@@ -191,3 +191,10 @@ commit (`0x$(git rev-parse HEAD | cut -c1-16)`) so builds stay reproducible,
 and ship `opcodes::FINGERPRINT` with challenges so mismatched clients fail
 fast. Only the wire format changes: the assembler, disassembler and VM
 semantics are untouched.
+
+## Memory profile experiment
+
+The [ASIC resistance experiment](docs/experiments/asic-resistance.md) compares
+active scratchpads from 16 KiB to 1 MiB with two memory-gadget weights.
+It includes repeatable WASM benchmarks and raw results. These measurements
+quantify runtime cost, not ASIC resistance. Deployment defaults are unchanged.
