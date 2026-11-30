@@ -145,75 +145,93 @@ devices earn partial credit instead of nothing.
 round-trips. It's two passes: the first records which bundle each label
 points at, the second parses slots against a per-opcode operand signature.
 
-## Client and server modules (`soteria-client`, `soteria-server`)
+## Typed client and server components
 
-`cargo build --release -p soteria-client -p soteria-server --target wasm32-unknown-unknown`
-produces two core modules with no imports: `soteria_client.wasm` solves (for
-browsers) and `soteria_server.wasm` verifies (for wazero). In both, the host
-gets a buffer from `soteria_alloc(len)` and writes a request in the
-`soteria::wire` layout (seed, params, challenge, then epoch/nonce pairs for the server).
-Negative results mean a malformed request. `soteria_fingerprint` identifies
-the opcode numbering. `soteria_semantics_version` identifies the challenge
-semantics separately. Both modules must agree on both values. Bump
-`SEMANTICS_VERSION` when VM behavior, program generation, or proof semantics
-change. Browser proofs carry `semanticsVersion`; old or missing versions fail
-closed and require a page reload.
+[`wit/soteria.wit`](wit/soteria.wit) defines the client and server interfaces.
+Both guests use typed records for challenge parameters, proofs, and lane progress.
+`wit-bindgen` generates the Rust boundary. Gravity generates Go bindings for wazero.
+`wasm-tools` packages components, and jco generates the browser bindings.
+The VM still uses Wasm SIMD. No WASI host services are required.
 
-The server's `soteria_verify` returns 1 or 0, and `soteria_verify_best`
-returns the credited attempts. The client runs in steps so a Web Worker can
-check its deadline:
+Install Rust, Go, Node.js, npm, and Wasmtime. Add the Wasm targets, then build:
 
-```js
-client.soteria_search(ptr, len, 32);               // or soteria_solve(ptr, len)
-while (performance.now() < deadline && client.soteria_step(16) === 0) {}
-const nonces = new Uint32Array(client.memory.buffer,
-  client.soteria_nonces(), client.soteria_nonces_len());
-const epochs = new Uint32Array(client.memory.buffer,
-  client.soteria_epochs(), client.soteria_nonces_len());
+```sh
+rustup target add wasm32-unknown-unknown wasm32-wasip1
+go generate ./challenge/soteria
+cargo test --release
+go test ./...
+npm test
+npx playwright install chromium firefox webkit
+npm run test:browser
 ```
 
-`soteria_attempts()` returns the actual cumulative nonce count as a u64
-(JavaScript BigInt), including attempts across chained sub-challenges.
+`go generate` installs pinned Gravity and wasm-tools versions under `target/tools`
+when they are missing. It installs the locked npm tools and builds both guests
+in one Cargo invocation. Set `SOTERIA_OPCODE_SEED` for that invocation to select
+the opcode numbering for both guests.
 
-The Go integration accepts difficulty 0 through 33. Threshold solving searches
-32-bit nonces within a 32-bit epoch. After the final unsuccessful batch, the
-solver advances the epoch and starts again at nonce zero. Each solution carries
-its epoch, and each next sub-challenge starts at epoch zero.
+The generated Go packages embed core Wasm under `challenge/soteria/internal`.
+Generated components and JavaScript declarations live under `target/components`.
+Browser assets live under `challenge/soteria/static/public`.
+Wasm and browser assets are ignored by Git; regenerate them before a Go build.
+Generated Go bindings are tracked and must match the pinned generator output.
+
+The client owns one job per instance. `startSolve` starts a threshold solve;
+`startSearch` starts a best-effort search with K between 2 and 32. `step` returns `working` or `done`.
+`snapshot` returns owned solution and lane lists, actual attempts, and the best-effort estimate:
+
+```js
+client.startSearch(input, 32);
+while (performance.now() < deadline && client.step(16) === "working") {}
+const { solutions, lanes, attempts, estimate } = client.snapshot();
+```
+
+Each lane record contains `nonce`, `head`, `bestNonce`, and `bestHead`.
+The worker posts these records to the lane visualizer.
+The server exports `verify`, `verifyBest`, `semanticsVersion`, and `fingerprint`.
+Invalid proofs return false or zero credit. Invalid inputs return typed failures.
+Go callers recover failures with `errors.As` and `ResultError[Failure]`.
+JavaScript callers receive errors whose `payload` holds the WIT failure case.
+
+The page sends structured JSON. Seeds use decimal strings to preserve all 64 bits;
+the worker converts them to `BigInt`. Challenge bytes use numeric arrays.
+All browser dependencies share a content-versioned URL directory.
+The proof URL carries decimal nonces and epochs, `semanticsVersion`, and the hexadecimal opcode fingerprint.
+
+This replaces the previous raw-memory ABI without a compatibility shim.
+The `.sotb` program format and proof semantics are unchanged.
+`TestJcoGravityInterop` compares both hosts using the same large seed, snapshots,
+nonces, and best-effort credit. Browser tests exercise the real Anubis method,
+including the fallback for an incorrect Wasm MIME type.
+
+## Epoch proofs and verifier pooling
+
+Threshold solving supports difficulties 0 through 33. Each solution is a typed
+`{epoch, nonce}` record. After an unsuccessful nonce space, the solver advances
+the epoch and starts again at nonce zero. Chained sub-challenges restart at epoch zero.
 
 Epoch zero preserves the original sub-challenge input. Later epochs hash the
 base sub-challenge, the little-endian epoch, and the domain tag
-`soteria/nonce-epoch/v1` in a zero-padded 64-byte SHA-256 message. This input
-also changes block-program seeds. Verification derives the submitted epoch
-directly and runs one aligned batch; it does not search earlier epochs.
-Chaining uses the accepted digest. `ERR_EXHAUSTED` occurs only after the last
-nonce of epoch `4294967295`. This finite space makes exhaustion impractical
-at supported difficulties, but does not guarantee every challenge has a solution.
+`soteria/nonce-epoch/v1` in a zero-padded 64-byte SHA-256 message.
+This input also changes block-program seeds. Verification derives the submitted
+epoch directly and runs one aligned batch, without searching earlier epochs.
+The `exhausted` failure occurs only after the last nonce of epoch `4294967295`.
+This finite space does not guarantee that every challenge has a solution.
 
-Semantics version 2 keeps the 84-byte header and encodes each proof as
-`epoch:u32le, nonce:u32le`. HTTP submissions require an `epochs` list with
-one entry per nonce. The Go host rejects modules with another semantics
-version, even when both modules agree. Old pages must reload.
+Both guests export semantics version 2. Go rejects unsupported versions and
+mismatched client/server versions. The worker rejects a mismatched page version.
+HTTP submissions require one epoch per nonce and `semanticsVersion=2`.
+Outstanding pages from an older interface must reload.
 
 Best-effort mode remains in epoch zero and rejects nonzero-epoch submissions.
-The Rust `request` and Go `Params.Request` helpers encode epoch-zero nonces;
-use `request_proofs` or `RequestProofs` for explicit epochs. The Rust stepped
-`Solver` and Go `SolveProofs` preserve epochs. Legacy `Challenge::solve` is
-limited to epoch zero; Go `Solve` returns an error if a result needs an epoch.
-The cumulative attempt counter saturates at `u64::MAX` rather than wrapping.
-JavaScript progress uses a Number, so extremely large counts can lose precision.
+Snapshots include the cumulative attempt count as a `u64`, which saturates
+instead of wrapping. Generated JavaScript bindings return an unsigned `BigInt`.
+The progress display converts it to a Number, so extremely large counts lose precision.
 
-The Go verifier reuses instances with exclusive ownership per call. Each
-module permits at most `min(GOMAXPROCS, 16)` active instances and caps each
-instance at 8 MiB of linear memory. Admission respects request cancellation.
-Errors, traps, and cancellation discard the instance. Client solver instances
-are not reused.
-
-In threshold mode, `soteria_lanes()` points at 16 u32s for progress displays:
-per lane, the latest nonce and digest head (`be32(digest[0..4])`, solved when
-below the threshold), then the nonce and head of the lane's lowest digest
-since the previous solution (kept once the job is done). The Anubis page
-draws these as its lane visualizer; `go run ./cmd/soteriabench` serves that
-page in an endless loop.
+The Go verifier pool grants exclusive ownership of each instance during a call.
+Each pool permits at most `min(GOMAXPROCS, 16)` active instances, with an
+8 MiB linear-memory cap per instance. Admission respects cancellation.
+Errors, traps, and cancellation discard instances. Client instances are not pooled.
 
 ## Tools (`soteria-cli`)
 
@@ -237,7 +255,7 @@ values; opcode *i* is encoded as `PERM[i]`, and every other byte decodes as
 `BadOpcode`. Unset means the identity mapping. Derive the seed from the
 commit (`0x$(git rev-parse HEAD | cut -c1-16)`) so builds stay reproducible,
 and ship `opcodes::FINGERPRINT` with challenges so mismatched clients fail
-fast. Only the wire format changes: the assembler, disassembler and VM
+fast. Only the instruction encoding changes: the assembler, disassembler and VM
 semantics are untouched.
 
 ## Integration tests
