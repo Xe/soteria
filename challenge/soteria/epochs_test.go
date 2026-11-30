@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"github.com/Xe/soteria/challenge/soteria/internal/server"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -17,18 +18,18 @@ import (
 // Find proofs for chosen epochs by checking short prefixes. Solutions changes
 // the required proof count, not the generated program or chained sub-challenges.
 // This exercises the real verifier without searching billions of epoch-0 nonces.
-func epochProofs(t *testing.T, server *module, params *Params, epochs []uint32) []Proof {
+func epochProofs(t *testing.T, verifier *verifier, params *Params, epochs []uint32) []Proof {
 	t.Helper()
 	proofs := make([]Proof, 0, len(epochs))
 	for j, epoch := range epochs {
 		prefix := *params
-		prefix.Solutions = uint32(j + 1)
+		prefix.Params.Solutions = uint32(j + 1)
 		proofs = append(proofs, Proof{Epoch: epoch})
 		found := false
 		for nonce := uint32(0); nonce < 4096; nonce++ {
 			proofs[j].Nonce = nonce
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			ok, err := server.Verify(ctx, prefix.RequestProofs(proofs))
+			ok, err := verifier.Verify(ctx, server.ProofInput{Input: prefix, Solutions: proofs})
 			cancel()
 			if err != nil {
 				t.Fatalf("epoch %d nonce %d: %v", epoch, nonce, err)
@@ -102,8 +103,8 @@ func TestEpochDifficulty33(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Threshold != 2 || p.Solutions != 4 {
-		t.Fatalf("difficulty33 params: threshold=%d solutions=%d", p.Threshold, p.Solutions)
+	if p.Params.Threshold != 2 || p.Params.Solutions != 4 {
+		t.Fatalf("difficulty33 params: threshold=%d solutions=%d", p.Params.Threshold, p.Params.Solutions)
 	}
 	if _, err := NewParams([]byte("epoch-difficulty-boundary"), 34); !errors.Is(err, ErrDifficulty) {
 		t.Fatalf("difficulty34: %v", err)

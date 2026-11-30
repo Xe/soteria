@@ -1,4 +1,6 @@
 /target
 *.sotb
 *.wasm
-/tests/browser/node_modules
+
+node_modules/
+/challenge/soteria/static/public/

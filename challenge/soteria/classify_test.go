@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -41,15 +42,15 @@ func TestNewPhoneParams(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if phone.Solutions != 2 {
-		t.Errorf("solutions = %d, want 2", phone.Solutions)
+	if phone.Params.Solutions != 2 {
+		t.Errorf("solutions = %d, want 2", phone.Params.Solutions)
 	}
 	// Expected attempts are solutions * 2^32 / threshold.
-	attempts := func(p *Params) float64 { return float64(p.Solutions) * (1 << 32) / float64(p.Threshold) }
+	attempts := func(p *Params) float64 { return float64(p.Params.Solutions) * (1 << 32) / float64(p.Params.Threshold) }
 	if got, want := attempts(phone), attempts(full)/16; got != want {
 		t.Errorf("phone attempts = %v, want a sixteenth of %v", got, attempts(full))
 	}
-	if phone.Seed != full.Seed || phone.Challenge != full.Challenge {
+	if phone.Seed != full.Seed || !bytes.Equal(phone.Challenge, full.Challenge) {
 		t.Error("phone params should only change the threshold and solution count")
 	}
 
@@ -71,15 +72,15 @@ func TestNewPhoneParams(t *testing.T) {
 				t.Logf("got:  %v", err)
 				t.Fatal("wrong error")
 			}
-			if err == nil && p.Threshold != tt.threshold {
-				t.Errorf("threshold = %#x, want %#x", p.Threshold, tt.threshold)
+			if err == nil && p.Params.Threshold != tt.threshold {
+				t.Errorf("threshold = %#x, want %#x", p.Params.Threshold, tt.threshold)
 			}
 		})
 	}
 }
 
 // issue runs Issue for a request with the given headers and returns the
-// soteria::wire request the page carries.
+// rendered challenge page.
 func issue(t *testing.T, i *Impl, st store.Interface, c *challenge.Challenge, difficulty int, headers map[string]string) string {
 	t.Helper()
 
@@ -154,7 +155,11 @@ func TestPhoneGrace(t *testing.T) {
 				want, _ = NewPhoneParams(randomData[:], difficulty)
 				wantDifficulty = PhoneDifficulty(difficulty)
 			}
-			if !strings.Contains(page, hex.EncodeToString(want.Request(nil))) {
+			encoded, err := json.Marshal(pageInput(want))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(page, string(encoded)) {
 				t.Fatalf("page doesn't carry the expected params (phone=%v)", tt.phone)
 			}
 			if !strings.Contains(page, fmt.Sprintf(`"difficulty":%d`, wantDifficulty)) {
@@ -163,7 +168,7 @@ func TestPhoneGrace(t *testing.T) {
 
 			req := mkRequest(t, map[string]string{
 				"nonces":           joinNonces(solveParams(t, want)),
-				"epochs":           joinNonces(make([]uint32, want.Solutions)),
+				"epochs":           joinNonces(make([]uint32, want.Params.Solutions)),
 				"fingerprint":      i.fingerprint,
 				"semanticsVersion": strconv.FormatUint(uint64(i.semanticsVersion), 10),
 				"elapsedTime":      "42",

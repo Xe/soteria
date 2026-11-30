@@ -4,9 +4,9 @@
 //
 //	import _ "github.com/Xe/soteria/challenge/soteria"
 //
-// The browser runs soteria_client.wasm in a Web Worker to find nonces, and
-// the server checks them with soteria_server.wasm under wazero. Both modules
-// are embedded, and are rebuilt with go generate.
+// The browser uses jco bindings in a Web Worker to find nonces. The server
+// uses Gravity bindings under wazero to verify them. Both are generated from
+// typed WIT guests and embedded during the Go build. Rebuild with go generate.
 package soteria
 
 import (
@@ -14,13 +14,17 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/Xe/soteria/challenge/soteria/internal/server"
 	"time"
 
 	"github.com/TecharoHQ/anubis"
@@ -43,12 +47,6 @@ const verifyTimeout = 5 * time.Second
 var (
 	//go:embed static
 	staticFS embed.FS
-
-	//go:embed static/soteria_client.wasm
-	clientWasm []byte
-
-	//go:embed static/soteria_server.wasm
-	serverWasm []byte
 )
 
 func init() {
@@ -60,7 +58,7 @@ type Impl struct {
 	once     sync.Once
 	setupErr error
 
-	server           *module
+	server           *verifier
 	classifier       *mrc.Middleware
 	classified       classifyCache
 	fingerprint      string
@@ -83,73 +81,74 @@ func (i *Impl) init(ctx context.Context) error {
 }
 
 func (i *Impl) load(ctx context.Context) error {
-	server, err := newModule(ctx, serverWasm, "soteria_verify")
+	factories, err := factories()
 	if err != nil {
-		return fmt.Errorf("server module: %w", err)
-	}
-
-	client, err := newModule(ctx, clientWasm, "soteria_solve", "soteria_step", "soteria_nonces", "soteria_nonces_len", "soteria_epochs")
-	if err != nil {
-		server.Close(ctx) //nolint:errcheck
-		return fmt.Errorf("client module: %w", err)
-	}
-	defer client.Close(ctx) //nolint:errcheck
-
-	// The opcode numbering is shuffled per build. Modules from different
-	// builds would disagree on every program, so refuse to start.
-	sfp, err := server.Fingerprint(ctx)
-	if err != nil {
-		server.Close(ctx) //nolint:errcheck
 		return err
 	}
-	cfp, err := client.Fingerprint(ctx)
+	clientInstance, err := factories.client.Instantiate(ctx)
 	if err != nil {
-		server.Close(ctx) //nolint:errcheck
+		return err
+	}
+	defer clientInstance.Close(ctx)
+	serverInstance, err := factories.server.Instantiate(ctx)
+	if err != nil {
+		return err
+	}
+	defer serverInstance.Close(ctx)
+	sfp, err := serverInstance.Fingerprint(ctx)
+	if err != nil {
+		return err
+	}
+	cfp, err := clientInstance.Fingerprint(ctx)
+	if err != nil {
 		return err
 	}
 	if sfp != cfp {
-		server.Close(ctx) //nolint:errcheck
 		return fmt.Errorf("soteria: client fingerprint %016x != server fingerprint %016x, rerun go generate", cfp, sfp)
 	}
 
-	sv, err := server.SemanticsVersion(ctx)
+	sv, err := serverInstance.SemanticsVersion(ctx)
 	if err != nil {
-		server.Close(ctx)
 		return err
 	}
-	cv, err := client.SemanticsVersion(ctx)
+	cv, err := clientInstance.SemanticsVersion(ctx)
 	if err != nil {
-		server.Close(ctx)
 		return err
 	}
-	if sv != wireSemanticsVersion {
-		server.Close(ctx)
-		return fmt.Errorf("soteria: unsupported server semantics version %d, Go host requires %d, rerun go generate", sv, wireSemanticsVersion)
-	}
-	if sv != cv {
-		server.Close(ctx)
-		return fmt.Errorf("soteria: client semantics version %d != server semantics version %d, rerun go generate", cv, sv)
+	if err := validateSemantics(sv, cv); err != nil {
+		return err
 	}
 	i.semanticsVersion = sv
 
-	h := sha256.New()
-	for _, name := range []string{"static/soteria_client.wasm", "static/main.js", "static/worker.js"} {
-		data, err := staticFS.ReadFile(name)
-		if err != nil {
-			server.Close(ctx) //nolint:errcheck
-			return fmt.Errorf("soteria: can't read %s: %w", name, err)
+	// Hash names and contents of every public dependency, in stable order.
+	entries, err := fs.ReadDir(staticFS, "static/public")
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			names = append(names, entry.Name())
 		}
+	}
+	sort.Strings(names)
+	h := sha256.New()
+	for _, name := range names {
+		data, err := staticFS.ReadFile("static/public/" + name)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(h, "%d:%s:%d:", len(name), name, len(data))
 		h.Write(data)
 	}
 
 	// Its own wazero runtime; this runs once, so it can't race ours.
 	classifier, err := newClassifier(ctx)
 	if err != nil {
-		server.Close(ctx) //nolint:errcheck
 		return fmt.Errorf("soteria: can't load the mobile request classifier: %w", err)
 	}
 
-	i.server = server
+	i.server = newVerifier(factories.server)
 	i.classifier = classifier
 	i.fingerprint = fmt.Sprintf("%016x", sfp)
 	i.cacheBuster = hex.EncodeToString(h.Sum(nil))[:16]
@@ -161,21 +160,24 @@ func (i *Impl) Setup(mux *http.ServeMux) error {
 		return err
 	}
 
-	sub, err := fs.Sub(staticFS, "static")
+	sub, err := fs.Sub(staticFS, "static/public")
 	if err != nil {
 		return err
 	}
 
-	files := http.StripPrefix(assetPath(), http.FileServerFS(sub))
+	prefix := assetPath() + i.cacheBuster + "/"
+	files := http.StripPrefix(prefix, http.FileServerFS(sub))
 	mux.Handle("GET "+assetPath(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch strings.TrimPrefix(r.URL.Path, assetPath()) {
-		case "main.js", "worker.js", "soteria_client.wasm":
-		default:
-			// Don't serve the server module or directory listings.
+		name := strings.TrimPrefix(r.URL.Path, prefix)
+		if !strings.HasPrefix(r.URL.Path, prefix) || strings.Contains(name, "/") || name == "" {
 			http.NotFound(w, r)
 			return
 		}
-		// Asset URLs carry a content hash, so they can be cached forever.
+		// This filesystem contains only generated browser assets.
+		if _, err := fs.Stat(sub, name); err != nil {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		files.ServeHTTP(w, r)
 	}))
@@ -183,16 +185,65 @@ func (i *Impl) Setup(mux *http.ServeMux) error {
 	return nil
 }
 
+// browserInput keeps the WIT record shape while making u64 lossless in JSON.
+// MarshalJSON normalizes generated Go field names to jco lowerCamelCase.
+type browserInput struct {
+	Seed      string        `json:"seed"`
+	Params    server.Params `json:"params"`
+	Challenge []uint32      `json:"challenge"`
+}
+
+func pageInput(p *Params) browserInput {
+	bytes := make([]uint32, len(p.Challenge))
+	for j, b := range p.Challenge {
+		bytes[j] = uint32(b)
+	}
+	return browserInput{Seed: strconv.FormatUint(p.Seed, 10), Params: p.Params, Challenge: bytes}
+}
+
+// MarshalJSON makes the two generated record types use the same field names
+// as jco, without maintaining a second handwritten parameter schema.
+func (p browserInput) MarshalJSON() ([]byte, error) {
+	lower := func(value any) (map[string]any, error) {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return nil, err
+		}
+		result := make(map[string]any, len(fields))
+		for key, value := range fields {
+			result[strings.ToLower(key[:1])+key[1:]] = value
+		}
+		return result, nil
+	}
+	params, err := lower(p.Params)
+	if err != nil {
+		return nil, err
+	}
+	mix, err := lower(p.Params.Mix)
+	if err != nil {
+		return nil, err
+	}
+	params["mix"] = mix
+	return json.Marshal(struct {
+		Seed      string   `json:"seed"`
+		Params    any      `json:"params"`
+		Challenge []uint32 `json:"challenge"`
+	}{p.Seed, params, p.Challenge})
+}
+
 // info is what the page script needs, rendered as JSON into the page.
 type info struct {
 	SemanticsVersion uint32            `json:"semanticsVersion"`
-	Request          string            `json:"request"` // hex soteria::wire header
+	Request          browserInput      `json:"request"`
 	Difficulty       int               `json:"difficulty"`
 	Threshold        uint32            `json:"threshold"`
 	Solutions        uint32            `json:"solutions"`
 	Fingerprint      string            `json:"fingerprint"`
 	WorkerURL        string            `json:"workerURL"`
-	WasmURL          string            `json:"wasmURL"`
 	PassURL          string            `json:"passURL"`
 	Strings          map[string]string `json:"strings"`
 }
@@ -217,18 +268,17 @@ func (i *Impl) Issue(w http.ResponseWriter, r *http.Request, lg *slog.Logger, in
 
 	loc := localization.GetLocalizer(r)
 	asset := func(name string) string {
-		return assetPath() + name + "?cacheBuster=" + i.cacheBuster
+		return assetPath() + i.cacheBuster + "/" + name
 	}
 
 	data := info{
 		SemanticsVersion: i.semanticsVersion,
-		Request:          hex.EncodeToString(p.Request(nil)),
+		Request:          pageInput(p),
 		Difficulty:       difficulty,
-		Threshold:        p.Threshold,
-		Solutions:        p.Solutions,
+		Threshold:        p.Params.Threshold,
+		Solutions:        p.Params.Solutions,
 		Fingerprint:      i.fingerprint,
 		WorkerURL:        asset("worker.js"),
-		WasmURL:          asset("soteria_client.wasm"),
 		PassURL:          strings.TrimSuffix(anubis.BasePrefix, "/") + anubis.APIPrefix + "pass-challenge",
 		Strings: map[string]string{
 			"calculating":           loc.T("js_calculating_difficulty"),
@@ -292,13 +342,13 @@ func (i *Impl) Validate(r *http.Request, lg *slog.Logger, in *chall.ValidateInpu
 	if epochsStr == "" {
 		return chall.NewError("validate", "invalid response", fmt.Errorf("%w epochs", chall.ErrMissingField))
 	}
-	epochFields := strings.SplitN(epochsStr, ",", int(p.Solutions)+1)
-	if len(epochFields) != int(p.Solutions) {
-		return chall.NewError("validate", "invalid response", fmt.Errorf("%w: got %d epochs, want %d", chall.ErrInvalidFormat, len(epochFields), p.Solutions))
+	epochFields := strings.SplitN(epochsStr, ",", int(p.Params.Solutions)+1)
+	if len(epochFields) != int(p.Params.Solutions) {
+		return chall.NewError("validate", "invalid response", fmt.Errorf("%w: got %d epochs, want %d", chall.ErrInvalidFormat, len(epochFields), p.Params.Solutions))
 	}
-	fields := strings.SplitN(noncesStr, ",", int(p.Solutions)+1)
-	if len(fields) != int(p.Solutions) {
-		return chall.NewError("validate", "invalid response", fmt.Errorf("%w: got %d nonces, want %d", chall.ErrInvalidFormat, len(fields), p.Solutions))
+	fields := strings.SplitN(noncesStr, ",", int(p.Params.Solutions)+1)
+	if len(fields) != int(p.Params.Solutions) {
+		return chall.NewError("validate", "invalid response", fmt.Errorf("%w: got %d nonces, want %d", chall.ErrInvalidFormat, len(fields), p.Params.Solutions))
 	}
 
 	proofs := make([]Proof, len(fields))
@@ -323,7 +373,7 @@ func (i *Impl) Validate(r *http.Request, lg *slog.Logger, in *chall.ValidateInpu
 	ctx, cancel := context.WithTimeout(r.Context(), verifyTimeout)
 	defer cancel()
 
-	ok, err := i.server.Verify(ctx, p.RequestProofs(proofs))
+	ok, err := i.server.Verify(ctx, server.ProofInput{Input: *p, Solutions: proofs})
 	if err != nil {
 		return chall.NewError("validate", "internal error", fmt.Errorf("%w: can't run verifier: %w", chall.ErrFailed, err))
 	}
@@ -348,4 +398,14 @@ func paramsFor(c *chall.Challenge, difficulty int, phone bool) (*Params, error) 
 		return NewPhoneParams(randomData, difficulty)
 	}
 	return NewParams(randomData, difficulty)
+}
+
+func validateSemantics(serverVersion, clientVersion uint32) error {
+	if serverVersion != supportedSemanticsVersion {
+		return fmt.Errorf("soteria: unsupported server semantics version %d, Go host requires %d, rerun go generate", serverVersion, supportedSemanticsVersion)
+	}
+	if clientVersion != serverVersion {
+		return fmt.Errorf("soteria: client semantics version %d != server semantics version %d, rerun go generate", clientVersion, serverVersion)
+	}
+	return nil
 }

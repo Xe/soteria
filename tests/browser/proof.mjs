@@ -30,22 +30,21 @@ try {
   if (result.semanticsVersion !== 2) throw new Error('missing worker semantics version');
   // Exercise the worker's stale-module boundary without starting the page solver.
   const stale = await browser.newPage();
-  await stale.route(/\/main\.js\?/, route => route.fulfill({ contentType: 'text/javascript', body: '' }));
+  await stale.route(/\/main\.js(?:\?|$)/, route => route.fulfill({ contentType: 'text/javascript', body: '' }));
   await stale.goto(process.argv[2]);
   for (const version of [undefined, result.semanticsVersion + 1]) {
     const error = await stale.evaluate(async version => {
       const info = JSON.parse(document.getElementById('soteria_info').textContent);
-      const module = await WebAssembly.compileStreaming(fetch(info.wasmURL));
-      const request = Uint8Array.from(info.request.match(/../g), byte => parseInt(byte, 16));
+      const request = info.request;
       return new Promise((resolve, reject) => {
-        const worker = new Worker(info.workerURL);
+        const worker = new Worker(info.workerURL, { type: "module" });
         const timeout = setTimeout(() => { worker.terminate(); reject(new Error('worker mismatch timed out')); }, 5000);
         worker.onmessage = ({ data }) => {
           clearTimeout(timeout);
           worker.terminate();
           resolve(data.error);
         };
-        worker.postMessage({ module, request, semanticsVersion: version });
+        worker.postMessage({ request, semanticsVersion: version });
       });
     }, version);
     if (!error?.includes('semantics')) throw new Error(`expected worker compatibility error, got ${error}`);

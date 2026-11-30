@@ -8,3 +8,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 soteria = { path = "../soteria" }
+wit-bindgen = "=0.62.0"

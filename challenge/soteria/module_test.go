@@ -9,15 +9,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tetratelabs/wazero/api"
+	"github.com/Xe/soteria/challenge/soteria/internal/server"
 )
 
-func testServerModule(t *testing.T) *module {
+func testServerModule(t *testing.T) *verifier {
 	t.Helper()
-	m, err := newModule(t.Context(), serverWasm, "soteria_verify")
+	f, err := factories()
 	if err != nil {
 		t.Fatal(err)
 	}
+	m := newVerifier(f.server)
 	t.Cleanup(func() {
 		if err := m.Close(context.Background()); err != nil {
 			t.Error(err)
@@ -28,11 +29,11 @@ func testServerModule(t *testing.T) *module {
 
 func TestModuleReusesHealthyVerifier(t *testing.T) {
 	m := testServerModule(t)
-	var first api.Module
-	if err := m.with(t.Context(), func(inst api.Module) error { first = inst; return nil }); err != nil {
+	var first *verifierInstance
+	if err := m.with(t.Context(), func(inst *verifierInstance) error { first = inst; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.with(t.Context(), func(inst api.Module) error {
+	if err := m.with(t.Context(), func(inst *verifierInstance) error {
 		if inst != first {
 			t.Error("healthy verifier instance was not reused")
 		}
@@ -48,12 +49,12 @@ func TestModuleAdmissionCancellation(t *testing.T) {
 	m := testServerModule(t)
 	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
-		finished <- m.with(t.Context(), func(api.Module) error { close(entered); <-release; return nil })
+		finished <- m.with(t.Context(), func(*verifierInstance) error { close(entered); <-release; return nil })
 	}()
 	<-entered
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	err := m.with(ctx, func(api.Module) error { t.Error("admitted beyond concurrency limit"); return nil })
+	err := m.with(ctx, func(*verifierInstance) error { t.Error("admitted beyond concurrency limit"); return nil })
 	close(release)
 	if e := <-finished; e != nil {
 		t.Error(e)
@@ -69,8 +70,8 @@ func TestModuleDiscardsUnhealthyInstances(t *testing.T) {
 			m := testServerModule(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			var first api.Module
-			_ = m.with(ctx, func(inst api.Module) error {
+			var first *verifierInstance
+			_ = m.with(ctx, func(inst *verifierInstance) error {
 				first = inst
 				switch mode {
 				case "error":
@@ -80,9 +81,9 @@ func TestModuleDiscardsUnhealthyInstances(t *testing.T) {
 				case "closed":
 					return inst.Close(context.Background())
 				case "trap":
-					_, err := inst.ExportedFunction("soteria_verify").Call(ctx, 0xffffffff, 84)
+					_, err := inst.Verify(ctx, server.ProofInput{Input: server.ChallengeInput{Challenge: make([]byte, 9<<20)}})
 					if err == nil {
-						t.Error("expected out-of-bounds trap")
+						t.Error("expected guest memory-limit trap")
 					}
 					return err
 				}
@@ -91,11 +92,11 @@ func TestModuleDiscardsUnhealthyInstances(t *testing.T) {
 			if !first.IsClosed() {
 				t.Error("unhealthy instance left open")
 			}
-			if err := m.with(t.Context(), func(inst api.Module) error {
+			if err := m.with(t.Context(), func(inst *verifierInstance) error {
 				if first == inst {
 					t.Error("unhealthy instance reused")
 				}
-				_, err := inst.ExportedFunction("soteria_fingerprint").Call(t.Context())
+				_, err := inst.Fingerprint(t.Context())
 				return err
 			}); err != nil {
 				t.Fatal(err)
@@ -109,16 +110,16 @@ func TestModuleCloseDrainsCallsAndRejectsWaiters(t *testing.T) {
 	defer runtime.GOMAXPROCS(old)
 	m := testServerModule(t)
 	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-	var inst api.Module
+	var inst *verifierInstance
 	go func() {
-		finished <- m.with(t.Context(), func(i api.Module) error { inst = i; close(entered); <-release; return nil })
+		finished <- m.with(t.Context(), func(i *verifierInstance) error { inst = i; close(entered); <-release; return nil })
 	}()
 	<-entered
 	closed := make(chan error, 1)
 	go func() { closed <- m.Close(context.Background()) }()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := m.with(ctx, func(api.Module) error { t.Error("call admitted during close"); return nil }); err == nil {
+	if err := m.with(ctx, func(*verifierInstance) error { t.Error("call admitted during close"); return nil }); err == nil {
 		t.Error("closed module accepted call")
 	}
 	close(release)
@@ -131,7 +132,7 @@ func TestModuleCloseDrainsCallsAndRejectsWaiters(t *testing.T) {
 	if !inst.IsClosed() {
 		t.Error("active instance leaked on close")
 	}
-	if err := m.with(t.Context(), func(api.Module) error { t.Error("closed module accepted callback"); return nil }); err == nil {
+	if err := m.with(t.Context(), func(*verifierInstance) error { t.Error("closed module accepted callback"); return nil }); err == nil {
 		t.Error("missing closed error")
 	}
 }
@@ -139,8 +140,8 @@ func TestModuleCloseDrainsCallsAndRejectsWaiters(t *testing.T) {
 func TestModuleConcurrentProofIsolation(t *testing.T) {
 	m := testServerModule(t)
 	type proof struct {
-		req     []byte
-		invalid []byte
+		req     server.ProofInput
+		invalid server.ProofInput
 	}
 	proofs := make([]proof, 6)
 	for i := range proofs {
@@ -148,9 +149,9 @@ func TestModuleConcurrentProofIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.Scratchpad = uint32(1 << (14 + i))
+		p.Params.Scratchpad = uint32(1 << (14 + i))
 		nonces := solveParams(t, p)
-		proofs[i] = proof{p.Request(nonces), p.Request(nil)}
+		proofs[i] = proof{server.ProofInput{Input: *p, Solutions: epochZeroProofs(nonces)}, server.ProofInput{Input: *p}}
 	}
 	var wg sync.WaitGroup
 	for i := range 32 {
@@ -173,11 +174,12 @@ func TestModuleConcurrentProofIsolation(t *testing.T) {
 
 func TestModuleMalformedRequestDiscardsInstance(t *testing.T) {
 	m := testServerModule(t)
-	var first api.Module
-	if err := m.with(t.Context(), func(inst api.Module) error { first = inst; return nil }); err != nil {
+	var first *verifierInstance
+	if err := m.with(t.Context(), func(inst *verifierInstance) error { first = inst; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Verify(t.Context(), []byte{1}); !errors.Is(err, ErrModule) {
+	var failure *server.ResultError[server.Failure]
+	if _, err := m.Verify(t.Context(), server.ProofInput{Input: server.ChallengeInput{Challenge: []byte{1}}}); !errors.As(err, &failure) || failure.Value != server.FailureInvalidChallengeLength {
 		t.Fatalf("malformed request: %v", err)
 	}
 	if !first.IsClosed() {
@@ -205,13 +207,13 @@ func TestModuleCancellationAfterReturnDoesNotPoisonReuse(t *testing.T) {
 
 func TestModuleCancelledWasmCallIsReplaced(t *testing.T) {
 	m := testServerModule(t)
-	var first api.Module
+	var first *verifierInstance
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	err := m.with(ctx, func(inst api.Module) error {
+	err := m.with(ctx, func(inst *verifierInstance) error {
 		first = inst
 		cancel()
-		_, err := inst.ExportedFunction("soteria_fingerprint").Call(ctx)
+		_, err := inst.Fingerprint(ctx)
 		return err
 	})
 	if err == nil {
