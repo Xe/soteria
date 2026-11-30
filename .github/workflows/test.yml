@@ -32,9 +32,9 @@ jobs:
       - name: Generate fresh modules and assets
         run: |
           if [ -z "$SOTERIA_OPCODE_SEED" ]; then unset SOTERIA_OPCODE_SEED; fi
-          npm install --global esbuild@0.28.2
           rm -f challenge/soteria/static/*.wasm
           go generate ./challenge/soteria
+      - run: npm test
       - run: node --test tests/browser/worker.test.mjs
       - run: go test ./...
       - run: go test -race ./challenge/soteria
@@ -48,3 +48,4 @@ jobs:
           for browser in chromium firefox webkit; do
             SOTERIA_BROWSER="$browser" go test ./challenge/soteria -run '^TestBrowserProof$' -count=1 -v
           done
+      - run: npm run test:browser

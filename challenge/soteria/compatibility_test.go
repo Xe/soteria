@@ -1,6 +1,7 @@
 package soteria
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -36,82 +37,45 @@ func TestProofSemanticsVersion(t *testing.T) {
 	}
 }
 
-// compatibilityModule isolates the startup contract from proof execution. Its
-// exports are valid WASM functions; only the version differs between fixtures.
-func compatibilityModule(version byte, includeVersion bool) []byte {
-	wasm := []byte{0, 97, 115, 109, 1, 0, 0, 0}
-	section := func(id byte, data []byte) { wasm = append(wasm, id, byte(len(data))); wasm = append(wasm, data...) }
-	section(1, []byte{2, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x7e})
-	section(3, []byte{2, 0, 1})
-	names := []string{"soteria_alloc", "soteria_verify", "soteria_solve", "soteria_step", "soteria_nonces", "soteria_nonces_len", "soteria_epochs"}
-	if includeVersion {
-		names = append(names, "soteria_semantics_version")
-	}
-	exports := []byte{byte(len(names) + 1)}
-	for _, name := range names {
-		exports = append(exports, byte(len(name)))
-		exports = append(exports, name...)
-		exports = append(exports, 0, 0)
-	}
-	name := "soteria_fingerprint"
-	exports = append(exports, byte(len(name)))
-	exports = append(exports, name...)
-	exports = append(exports, 0, 1)
-	// Export section exceeds one-byte LEB128; encode its length explicitly.
-	wasm = append(wasm, 7, byte(len(exports))|0x80, byte(len(exports)>>7))
-	wasm = append(wasm, exports...)
-	section(10, []byte{2, 4, 0, 0x41, version, 0x0b, 4, 0, 0x42, 7, 0x0b})
-	return wasm
-}
-
 func TestModuleSemanticsCompatibility(t *testing.T) {
-	oldServer, oldClient := serverWasm, clientWasm
-	defer func() { serverWasm, clientWasm = oldServer, oldClient }()
 	for _, tc := range []struct {
-		name    string
-		version byte
-		present bool
+		name           string
+		server, client uint32
 	}{
-		{"mismatched", 3, true}, {"missing", 1, false}, {"unversioned", 0, true},
+		{"mismatched", 2, 3}, {"missing", 2, 0}, {"old", 1, 1}, {"future", 3, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			serverWasm = compatibilityModule(2, true)
-			clientWasm = compatibilityModule(tc.version, tc.present)
-			err := (&Impl{}).load(t.Context())
-			if tc.present {
-				if err == nil || !strings.Contains(err.Error(), "semantics version") {
-					t.Fatalf("expected semantics mismatch, got %v", err)
-				}
-			} else if !errors.Is(err, ErrMissingExport) || !strings.Contains(err.Error(), "soteria_semantics_version") {
-				t.Fatalf("expected missing semantics export, got %v", err)
+			if err := validateSemantics(tc.server, tc.client); err == nil || !strings.Contains(err.Error(), "semantics version") {
+				t.Fatalf("expected incompatible semantics: %v", err)
 			}
 		})
+	}
+	if err := validateSemantics(2, 2); err != nil {
+		t.Fatal(err)
 	}
 }
 
 func TestModuleSemanticsExport(t *testing.T) {
-	for _, wasm := range [][]byte{clientWasm, serverWasm} {
-		m, err := newModule(t.Context(), wasm)
-		if err != nil {
-			t.Fatal(err)
-		}
-		version, err := m.SemanticsVersion(t.Context())
-		m.Close(t.Context())
-		if err != nil || version != 2 {
-			t.Fatalf("version=%d, err=%v", version, err)
-		}
+	f, err := factories()
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestHostRejectsUnsupportedModuleSemantics(t *testing.T) {
-	oldServer, oldClient := serverWasm, clientWasm
-	defer func() { serverWasm, clientWasm = oldServer, oldClient }()
-	for _, version := range []byte{1, 3} {
-		serverWasm = compatibilityModule(version, true)
-		clientWasm = compatibilityModule(version, true)
-		err := (&Impl{}).load(t.Context())
-		if err == nil || !strings.Contains(err.Error(), "semantics version") {
-			t.Fatalf("version=%d expected host semantics rejection, got %v", version, err)
+	c, err := f.client.Instantiate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(t.Context())
+	s, err := f.server.Instantiate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(t.Context())
+	for _, module := range []interface {
+		SemanticsVersion(context.Context) (uint32, error)
+	}{c, s} {
+		version, err := module.SemanticsVersion(t.Context())
+		if err != nil || version != supportedSemanticsVersion {
+			t.Fatalf("version=%d, err=%v", version, err)
 		}
 	}
 }

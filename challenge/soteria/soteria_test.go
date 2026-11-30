@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Xe/soteria/challenge/soteria/internal/client"
+	"github.com/Xe/soteria/challenge/soteria/internal/server"
 	"io"
 	"log/slog"
 	"net/http"
@@ -49,15 +52,37 @@ func solve(t testing.TB, randomData []byte, difficulty int) []uint32 {
 func solveParams(t testing.TB, p *Params) []uint32 {
 	t.Helper()
 
-	client, err := newModule(t.Context(), clientWasm, "soteria_solve")
+	factories, err := factories()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close(t.Context()) //nolint:errcheck
-
-	nonces, err := client.Solve(t.Context(), p.Request(nil))
+	instance, err := factories.client.Instantiate(t.Context())
 	if err != nil {
-		t.Fatalf("can't solve: %v", err)
+		t.Fatal(err)
+	}
+	defer instance.Close(t.Context())
+	if err := instance.StartSolve(t.Context(), clientInput(p)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		progress, err := instance.Step(t.Context(), 256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if progress == client.ProgressDone {
+			break
+		}
+	}
+	snapshot, err := instance.Snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonces := make([]uint32, len(snapshot.Solutions))
+	for j, proof := range snapshot.Solutions {
+		if proof.Epoch != 0 {
+			t.Fatal("test helper requires epoch zero")
+		}
+		nonces[j] = proof.Nonce
 	}
 	return nonces
 }
@@ -129,39 +154,26 @@ func TestThreshold(t *testing.T) {
 	}
 }
 
-// TestRequestLayout pins the encoder to the soteria::wire layout.
-func TestRequestLayout(t *testing.T) {
-	t.Parallel()
-
-	p := &Params{
-		Seed:       0x0102030405060708,
-		Gadgets:    32,
-		Mix:        [6]uint32{8, 3, 2, 3, 2, 1},
-		Scratchpad: 1 << 14,
-		Threshold:  1 << 24,
-		Solutions:  4,
-		Flags:      7,
+// The page transport must not round a u64 seed or base64-encode challenge bytes.
+func TestPageInputPreservesSeed(t *testing.T) {
+	p := &Params{Seed: ^uint64(0), Challenge: []byte{0, 128, 255}, Params: server.Params{Chained: true, Mix: server.Mix{Alu: 8}}}
+	data, err := json.Marshal(pageInput(p))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for j := range p.Challenge {
-		p.Challenge[j] = byte(j)
+	var got struct {
+		Seed      string
+		Challenge []uint32
+		Params    struct {
+			Chained bool
+			Mix     struct{ Alu uint32 }
+		}
 	}
-
-	want, _ := hex.DecodeString("" +
-		"0807060504030201" + // seed
-		"20000000" + // gadgets
-		"08000000" + "03000000" + "02000000" + "03000000" + "02000000" + "01000000" + // mix
-		"00400000" + // scratchpad
-		"00000001" + // threshold
-		"04000000" + // solutions
-		"07000000" + // flags
-		"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" + // challenge
-		"00000000" + "2a000000" + "00000000" + "ffffffff") // epoch/nonce pairs
-
-	got := p.Request([]uint32{42, 0xFFFFFFFF})
-	if !bytes.Equal(got, want) {
-		t.Logf("want: %x", want)
-		t.Logf("got:  %x", got)
-		t.Fatal("request layout changed")
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Seed != "18446744073709551615" || len(got.Challenge) != 3 || got.Challenge[2] != 255 || !got.Params.Chained || got.Params.Mix.Alu != 8 {
+		t.Fatalf("lost WIT fields: %s", data)
 	}
 }
 
@@ -174,7 +186,7 @@ func TestNewParams(t *testing.T) {
 
 	a, _ := NewParams(bytes.Repeat([]byte{1}, 64), 1)
 	b, _ := NewParams(bytes.Repeat([]byte{2}, 64), 1)
-	if a.Seed == b.Seed || a.Challenge == b.Challenge {
+	if a.Seed == b.Seed || bytes.Equal(a.Challenge, b.Challenge) {
 		t.Error("different random data gave the same seed or challenge")
 	}
 }
@@ -196,14 +208,14 @@ func TestSetupServesAssets(t *testing.T) {
 		status      int
 		contentType string
 	}{
-		{name: "client module", file: "soteria_client.wasm", status: http.StatusOK, contentType: "application/wasm"},
+		{name: "client module", file: "soteria.core.wasm", status: http.StatusOK, contentType: "application/wasm"},
 		{name: "page script", file: "main.js", status: http.StatusOK, contentType: "text/javascript; charset=utf-8"},
 		{name: "worker", file: "worker.js", status: http.StatusOK, contentType: "text/javascript; charset=utf-8"},
 		{name: "server module is private", file: "soteria_server.wasm", status: http.StatusNotFound},
 		{name: "no directory listing", file: "", status: http.StatusNotFound},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			resp, err := http.Get(srv.URL + assetPath() + tt.file)
+			resp, err := http.Get(srv.URL + assetPath() + i.cacheBuster + "/" + tt.file)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -242,13 +254,35 @@ func TestIssue(t *testing.T) {
 	}
 
 	p, _ := NewParams(randomData[:], 4)
+	var payload map[string]json.RawMessage
+	html := buf.String()
+	marker := `id="soteria_info"`
+	start := strings.Index(html, marker)
+	if start < 0 {
+		t.Fatal("missing challenge data")
+	}
+	body := html[start:]
+	body = body[strings.Index(body, ">")+1 : strings.Index(body, "</script>")]
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
+		t.Fatal(err)
+	}
+	var input struct {
+		Seed      string   `json:"seed"`
+		Challenge []uint32 `json:"challenge"`
+	}
+	if err := json.Unmarshal(payload["request"], &input); err != nil {
+		t.Fatalf("request must be a typed JSON object: %v", err)
+	}
+	if input.Seed != strconv.FormatUint(p.Seed, 10) || len(input.Challenge) != 32 {
+		t.Fatalf("lost seed or challenge: %+v", input)
+	}
 	for _, want := range []string{
 		`id="soteria_info"`,
 		`id="lanes" aria-hidden="true"`,
 		`<a href="https://en.wikipedia.org/wiki/Proof_of_work">`,
-		hex.EncodeToString(p.Request(nil)),
+		strconv.FormatUint(p.Seed, 10),
 		i.fingerprint,
-		"main.js?cacheBuster=" + i.cacheBuster,
+		i.cacheBuster + "/main.js",
 	} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("page is missing %q", want)
@@ -433,7 +467,7 @@ func BenchmarkVerify(b *testing.B) {
 
 	randomData := sha256.Sum256([]byte(b.Name()))
 	p, _ := NewParams(randomData[:], 16)
-	req := p.Request(solve(b, randomData[:], 16))
+	req := server.ProofInput{Input: *p, Solutions: epochZeroProofs(solve(b, randomData[:], 16))}
 
 	for b.Loop() {
 		ok, err := i.server.Verify(b.Context(), req)

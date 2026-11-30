@@ -796,7 +796,7 @@ mod gadget_tests {
 
     /// Solve time on the interpreter, under wasmtime, at the Anubis method's
     /// difficulties: d means 2^d expected attempts over 4 chained solutions
-    /// (`threshold` in challenge/soteria/wire.go), with 256-nonce blocks.
+    /// (`threshold` in challenge/soteria/params.go), with 256-nonce blocks.
     /// Timing includes `Challenge::new`, as the client module's does.
     /// `cargo test --release bench_solve -- --ignored --nocapture`
     #[test]
@@ -1569,53 +1569,107 @@ mod best_tests {
     }
 }
 
-mod wire_tests {
-    use crate::gadgets::Params;
-    use crate::wire::*;
+mod input_tests {
+    use crate::gadgets::{Mix, Params};
+    use crate::input::{validate, Error, MAX_GADGETS, MAX_SOLUTIONS, MAX_WEIGHT};
 
-    /// Pins the byte layout the Go side writes.
     #[test]
-    fn request_layout_is_stable() {
-        let p = Params {
-            gadgets: 3,
-            threshold: 0x0102_0304,
-            chained: true,
-            ..Default::default()
-        };
-        let req = request(0x1122_3344_5566_7788, &p, &[0xAA; 32], &[5, 0xDEAD_BEEF]);
-        let hex: String = req.iter().map(|b| format!("{b:02x}")).collect();
-        let want = [
-            "8877665544332211",                                   // seed
-            "03000000",                                           // gadgets
-            "08000000030000000200000003000000020000000100000000", // mix (+ first byte of scratchpad)
+    fn typed_boundary_rejects_invalid_lengths_and_params() {
+        let p = Params::default();
+        for n in [0, 31, 33, 128] {
+            assert_eq!(
+                validate(&p, &vec![0; n]),
+                Err(Error::InvalidChallengeLength)
+            );
+        }
+        let bad = [
+            Params {
+                gadgets: MAX_GADGETS + 1,
+                ..p
+            },
+            Params {
+                scratchpad: 128,
+                ..p
+            },
+            Params {
+                scratchpad: 300,
+                ..p
+            },
+            Params {
+                scratchpad: (crate::MEM_SIZE * 2) as u32,
+                ..p
+            },
+            Params { threshold: 0, ..p },
+            Params { solutions: 0, ..p },
+            Params {
+                solutions: MAX_SOLUTIONS + 1,
+                ..p
+            },
+            Params { block: 1, ..p },
+            Params { block: 32, ..p },
+            Params {
+                block: u32::MAX,
+                ..p
+            },
+            Params {
+                mix: Mix {
+                    alu: 0,
+                    taps: 0,
+                    float: 0,
+                    memory: 0,
+                    lanes: 0,
+                    sha: 0,
+                },
+                ..p
+            },
         ];
-        assert!(hex.starts_with(&want.concat()), "{hex}");
-        assert_eq!(req.len(), HEADER + 16);
-        assert_eq!(
-            &req[36..52],
-            [0, 0x40, 0, 0, 4, 3, 2, 1, 1, 0, 0, 0, 7, 0, 0, 0]
-        );
-        assert_eq!(&req[52..84], [0xAA; 32]);
-        assert_eq!(
-            &req[84..],
-            [0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0xEF, 0xBE, 0xAD, 0xDE]
-        );
+        for p in bad {
+            assert_eq!(validate(&p, &[0; 32]), Err(Error::InvalidParams), "{p:?}");
+        }
+        for field in 0..6 {
+            let mut p = p;
+            let weights = [
+                &mut p.mix.alu,
+                &mut p.mix.taps,
+                &mut p.mix.float,
+                &mut p.mix.memory,
+                &mut p.mix.lanes,
+                &mut p.mix.sha,
+            ];
+            *weights.into_iter().nth(field).unwrap() = MAX_WEIGHT + 1;
+            assert_eq!(validate(&p, &[0; 32]), Err(Error::InvalidParams));
+        }
     }
 
     #[test]
-    fn parse_inverts_request() {
-        let p = Params {
-            gadgets: 7,
-            solutions: 3,
-            fold: false,
-            block: 10,
-            ..Default::default()
-        };
-        let r = parse(&request(42, &p, &[9; 32], &[1, 2, 3])).ok().unwrap();
-        assert_eq!(
-            (r.seed, r.challenge, r.nonces, r.epochs),
-            (42, [9; 32], vec![1, 2, 3], vec![0; 3])
-        );
-        assert_eq!(format!("{:?}", r.params), format!("{p:?}"));
+    fn typed_boundary_accepts_limits_without_changing_values() {
+        for block in [0, 2, 31] {
+            let p = Params {
+                gadgets: MAX_GADGETS,
+                solutions: MAX_SOLUTIONS,
+                scratchpad: crate::MEM_SIZE as u32,
+                threshold: u32::MAX,
+                block,
+                mix: Mix {
+                    alu: MAX_WEIGHT,
+                    taps: MAX_WEIGHT,
+                    float: MAX_WEIGHT,
+                    memory: MAX_WEIGHT,
+                    lanes: MAX_WEIGHT,
+                    sha: MAX_WEIGHT,
+                },
+                ..Default::default()
+            };
+            assert_eq!(validate(&p, &[0xAA; 32]), Ok([0xAA; 32]));
+        }
+        assert!(validate(
+            &Params {
+                gadgets: 0,
+                scratchpad: 256,
+                ..Default::default()
+            },
+            &[0; 32]
+        )
+        .is_ok());
     }
 }

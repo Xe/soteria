@@ -1,0 +1,76 @@
+package soteria:challenge@0.1.0;
+
+interface types {
+    record mix {
+        alu: u32,
+        taps: u32,
+        float: u32,
+        memory: u32,
+        lanes: u32,
+        sha: u32,
+    }
+    record params {
+        gadgets: u32,
+        mix: mix,
+        scratchpad: u32,
+        threshold: u32,
+        solutions: u32,
+        chained: bool,
+        fold: bool,
+        fill: bool,
+        block: u32,
+    }
+    record challenge-input {
+        seed: u64,
+        params: params,
+        challenge: list<u8>,
+    }
+    record solution {
+        epoch: u32,
+        nonce: u32,
+    }
+    record proof-input {
+        input: challenge-input,
+        solutions: list<solution>,
+    }
+    record lane {
+        nonce: u32,
+        head: u32,
+        best-nonce: u32,
+        best-head: u32,
+    }
+    record snapshot {
+        solutions: list<solution>,
+        lanes: list<lane>,
+        attempts: u64,
+        estimate: f64,
+    }
+    enum failure {
+        invalid-params,
+        invalid-challenge-length,
+        no-job,
+        exhausted,
+    }
+    enum progress {
+        working,
+        done,
+    }
+}
+
+world soteria-client {
+    use types.{challenge-input, snapshot, failure, progress};
+    export start-solve: func(input: challenge-input) -> result<_, failure>;
+    export start-search: func(input: challenge-input, k: u32) -> result<_, failure>;
+    export step: func(batches: u32) -> result<progress, failure>;
+    export snapshot: func() -> snapshot;
+    export semantics-version: func() -> u32;
+    export fingerprint: func() -> u64;
+}
+
+world soteria-server {
+    use types.{proof-input, failure};
+    export verify: func(proof: proof-input) -> result<bool, failure>;
+    export verify-best: func(proof: proof-input) -> result<f64, failure>;
+    export semantics-version: func() -> u32;
+    export fingerprint: func() -> u64;
+}

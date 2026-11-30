@@ -5,23 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-)
 
-// These mirror soteria::wire. The layout is pinned by request_layout_is_stable
-// on the Rust side.
-const (
-	headerSize = 84
-
-	// The Go encoder and form parser implement this proof layout.
-	wireSemanticsVersion uint32 = 2
-
-	flagChained = 1 << 0
-	flagFold    = 1 << 1
-	flagFill    = 1 << 2
-
-	// flagBlockShift positions Params::block (log2 nonces per program)
-	// in bits 8..16 of the flags.
-	flagBlockShift = 8
+	"github.com/Xe/soteria/challenge/soteria/internal/server"
 )
 
 // blockBits is log2 of the nonces that share a program. Building a program
@@ -42,15 +27,9 @@ const (
 	phoneDifficultyCut = 4
 )
 
-// MaxDifficulty retains the original 33-bit work limit. Threshold solving
-// continues in a fresh epoch when a 32-bit nonce space has no solution.
+// MaxDifficulty is the highest difficulty whose per-solution threshold keeps
+// at least one bit, so a solution is expected well inside the nonce space.
 const MaxDifficulty = 31 + solutionBits
-
-// Proof selects one nonce in an independently derived epoch of a sub-challenge.
-type Proof struct {
-	Epoch uint32
-	Nonce uint32
-}
 
 var (
 	ErrDifficulty = errors.New("soteria: difficulty out of range")
@@ -60,18 +39,21 @@ var (
 // minRandomData is the least random data NewParams accepts: 128 bits.
 const minRandomData = 16
 
-// Params are the per-challenge knobs sent to the modules. Everything but
-// Threshold and the block size uses the Rust defaults
-// (gadgets::Params::default).
-type Params struct {
-	Seed       uint64
-	Gadgets    uint32
-	Mix        [6]uint32 // alu, taps, float, memory, lanes, sha
-	Scratchpad uint32
-	Threshold  uint32
-	Solutions  uint32
-	Flags      uint32
-	Challenge  [32]byte
+// Params is the generated WIT challenge record used at the verification boundary.
+type Params = server.ChallengeInput
+
+// Proof is one typed solution in a domain-separated nonce epoch.
+type Proof = server.Solution
+
+// The Go form parser supports this challenge semantics version.
+const supportedSemanticsVersion uint32 = 2
+
+func epochZeroProofs(nonces []uint32) []Proof {
+	proofs := make([]Proof, len(nonces))
+	for i, nonce := range nonces {
+		proofs[i] = Proof{Nonce: nonce}
+	}
+	return proofs
 }
 
 // threshold maps an Anubis difficulty to a per-solution threshold so that
@@ -124,50 +106,16 @@ func newParams(randomData []byte, difficulty, solutionBits int) (*Params, error)
 
 	h := sha512.Sum512(randomData)
 
-	p := &Params{
-		Seed:       binary.LittleEndian.Uint64(h[:8]),
-		Gadgets:    32,
-		Mix:        [6]uint32{8, 3, 2, 3, 2, 1},
-		Scratchpad: 1 << 14,
-		Threshold:  t,
-		Solutions:  1 << solutionBits,
-		Flags:      flagChained | flagFold | flagFill | blockBits<<flagBlockShift,
-	}
-	copy(p.Challenge[:], h[32:64])
-
-	return p, nil
-}
-
-// Request encodes epoch-zero nonces in the soteria::wire layout.
-// Use RequestProofs to preserve epochs returned by a threshold solver.
-func (p *Params) Request(nonces []uint32) []byte {
-	proofs := make([]Proof, len(nonces))
-	for i, nonce := range nonces {
-		proofs[i].Nonce = nonce
-	}
-	return p.RequestProofs(proofs)
-}
-
-// RequestProofs encodes (epoch, nonce) pairs after the shared request header.
-func (p *Params) RequestProofs(proofs []Proof) []byte {
-	b := make([]byte, headerSize, headerSize+8*len(proofs))
-	le := binary.LittleEndian
-
-	le.PutUint64(b[0:], p.Seed)
-	le.PutUint32(b[8:], p.Gadgets)
-	for i, w := range p.Mix {
-		le.PutUint32(b[12+4*i:], w)
-	}
-	le.PutUint32(b[36:], p.Scratchpad)
-	le.PutUint32(b[40:], p.Threshold)
-	le.PutUint32(b[44:], p.Solutions)
-	le.PutUint32(b[48:], p.Flags)
-	copy(b[52:], p.Challenge[:])
-
-	for _, proof := range proofs {
-		b = le.AppendUint32(b, proof.Epoch)
-		b = le.AppendUint32(b, proof.Nonce)
-	}
-
-	return b
+	return &Params{
+		Seed: binary.LittleEndian.Uint64(h[:8]),
+		Params: server.Params{
+			Gadgets:    32,
+			Mix:        server.Mix{Alu: 8, Taps: 3, Float: 2, Memory: 3, Lanes: 2, Sha: 1},
+			Scratchpad: 1 << 14,
+			Threshold:  t,
+			Solutions:  1 << solutionBits,
+			Chained:    true, Fold: true, Fill: true, Block: blockBits,
+		},
+		Challenge: append([]byte(nil), h[32:64]...),
+	}, nil
 }

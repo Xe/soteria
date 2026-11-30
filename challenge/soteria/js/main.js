@@ -41,28 +41,6 @@ const redirectURL = () => {
   return window.location.href;
 };
 
-const compile = async (url) => {
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`fetching ${url}: HTTP ${response.status}`);
-  }
-  try {
-    return await WebAssembly.compileStreaming(response.clone());
-  } catch (err) {
-    // A proxy may have rewritten the application/wasm Content-Type.
-    console.warn("soteria: streaming compile failed, buffering", err);
-    return await WebAssembly.compile(await response.arrayBuffer());
-  }
-};
-
-const hexToBytes = (hex) => {
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.substr(i * 2, 2), 16);
-  }
-  return out;
-};
-
 const hex = (n) => n.toString(16).padStart(8, "0");
 
 // Widest zero-bit bar, so difficulty 33 still fits a phone screen.
@@ -75,7 +53,7 @@ const span = (cls, text) => {
   return el;
 };
 
-// Draws soteria_lanes: each lane's latest nonce and digest head, how many of
+// Draws lane records: each lane's latest nonce and digest head, how many of
 // the leading zero bits a solution needs that head has, and the lane's lowest
 // head since the last solution. A head below the threshold solves. Classes
 // (dim, hit, best, solved) are styled in page.templ.
@@ -88,7 +66,7 @@ const drawLanes = ({ attempts, found, lanes }) => {
   const width = Math.max(header.length, 25 + cells) + 2;
   const nodes = [span("dim", header.padEnd(width) + "best\n")];
   for (let l = 0; l < 4; l++) {
-    const [nonce, head, , bestHead] = lanes.slice(l * 4, l * 4 + 4);
+    const { nonce, head, bestHead } = lanes[l];
     const filled = need === 0 ? cells : Math.round((Math.min(Math.clz32(head), need) * cells) / need);
     const solved = head < info.threshold;
     nodes.push(
@@ -106,9 +84,9 @@ const drawLanes = ({ attempts, found, lanes }) => {
   lanesView.style.display = "inline-block";
 };
 
-const solve = (module, request, onProgress) =>
+const solve = (request, onProgress) =>
   new Promise((resolve, reject) => {
-    const worker = new Worker(info.workerURL);
+    const worker = new Worker(info.workerURL, { type: "module" });
     worker.onmessage = ({ data }) => {
       if (data.error !== undefined) {
         worker.terminate();
@@ -124,7 +102,7 @@ const solve = (module, request, onProgress) =>
       worker.terminate();
       reject(new Error(event.message || "worker failed to start"));
     };
-    worker.postMessage({ module, request, semanticsVersion: info.semanticsVersion });
+    worker.postMessage({ request, semanticsVersion: info.semanticsVersion });
   });
 
 (async () => {
@@ -149,10 +127,9 @@ const solve = (module, request, onProgress) =>
   let apologized = false;
 
   try {
-    const module = await compile(info.wasmURL);
     const t0 = Date.now();
 
-    const result = await solve(module, hexToBytes(info.request), (data) => {
+    const result = await solve(info.request, (data) => {
       drawLanes(data);
       const { attempts } = data;
       // Same ease-out as main.ts: fast at first, slower as it gets unlikely.
@@ -173,8 +150,8 @@ const solve = (module, request, onProgress) =>
     u.searchParams.set("id", challenge.id);
     u.searchParams.set("nonces", result.nonces.join(","));
     u.searchParams.set("epochs", result.epochs.join(","));
-    u.searchParams.set("fingerprint", result.fingerprint);
     u.searchParams.set("semanticsVersion", result.semanticsVersion);
+    u.searchParams.set("fingerprint", result.fingerprint);
     u.searchParams.set("redir", redirectURL());
     u.searchParams.set("elapsedTime", `${t1 - t0}`);
 
