@@ -13,13 +13,13 @@
 //! 48  flags       u32   bit 0 chained, bit 1 fold, bit 2 fill,
 //!                         bits 8..16 block (0 or 2..=31)
 //! 52  challenge   [u8; 32]
-//! 84  nonces      u32 x n, the rest of the buffer
+//! 84  proofs      (epoch:u32, nonce:u32) x n, the rest of the buffer
 //! ```
 //!
 //! Solver requests carry no nonces. Params are validated here so bad input
 //! comes back as an error code instead of a trap.
 
-use crate::gadgets::{Mix, Params};
+use crate::gadgets::{Mix, Params, Proof};
 use crate::MEM_SIZE;
 
 pub const HEADER: usize = 84;
@@ -27,7 +27,7 @@ pub const MAX_GADGETS: u32 = 4096;
 pub const MAX_SOLUTIONS: u32 = 256;
 const MAX_WEIGHT: u32 = 1 << 16;
 
-/// Buffer shorter than the header, or nonces not a whole number of u32s.
+/// Buffer shorter than the header, or proofs not a whole number of epoch/nonce pairs.
 pub const ERR_LENGTH: i32 = -1;
 /// Params out of range or unknown flag bits.
 pub const ERR_PARAMS: i32 = -2;
@@ -38,11 +38,12 @@ pub struct Request {
     pub params: Params,
     pub challenge: [u8; 32],
     pub nonces: Vec<u32>,
+    pub epochs: Vec<u32>,
 }
 
 /// Parse and validate a request. Errors are `ERR_LENGTH` or `ERR_PARAMS`.
 pub fn parse(buf: &[u8]) -> Result<Request, i32> {
-    if buf.len() < HEADER || (buf.len() - HEADER) % 4 != 0 {
+    if buf.len() < HEADER || (buf.len() - HEADER) % 8 != 0 {
         return Err(ERR_LENGTH);
     }
     let u = |i: usize| u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
@@ -82,9 +83,13 @@ pub fn parse(buf: &[u8]) -> Result<Request, i32> {
             block: flags >> 8,
         },
         challenge: buf[52..84].try_into().unwrap(),
+        epochs: buf[HEADER..]
+            .chunks_exact(8)
+            .map(|c| u32::from_le_bytes(c[..4].try_into().unwrap()))
+            .collect(),
         nonces: buf[HEADER..]
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .chunks_exact(8)
+            .map(|c| u32::from_le_bytes(c[4..8].try_into().unwrap()))
             .collect(),
     })
 }
@@ -92,6 +97,15 @@ pub fn parse(buf: &[u8]) -> Result<Request, i32> {
 /// Encode a request. The reference for the layout above; hosts write the
 /// same bytes themselves.
 pub fn request(seed: u64, p: &Params, challenge: &[u8; 32], nonces: &[u32]) -> Vec<u8> {
+    let proofs: Vec<_> = nonces
+        .iter()
+        .map(|&nonce| Proof { epoch: 0, nonce })
+        .collect();
+    request_proofs(seed, p, challenge, &proofs)
+}
+
+/// Encode explicit epoch/nonce proof pairs.
+pub fn request_proofs(seed: u64, p: &Params, challenge: &[u8; 32], proofs: &[Proof]) -> Vec<u8> {
     let m = p.mix;
     let flags = p.chained as u32 | (p.fold as u32) << 1 | (p.fill as u32) << 2 | p.block << 8;
     let mut b = seed.to_le_bytes().to_vec();
@@ -110,8 +124,9 @@ pub fn request(seed: u64, p: &Params, challenge: &[u8; 32], nonces: &[u32]) -> V
         b.extend(x.to_le_bytes());
     }
     b.extend(challenge);
-    for n in nonces {
-        b.extend(n.to_le_bytes());
+    for proof in proofs {
+        b.extend(proof.epoch.to_le_bytes());
+        b.extend(proof.nonce.to_le_bytes());
     }
     b
 }
@@ -128,4 +143,35 @@ pub fn alloc(len: usize) -> *mut u8 {
 /// `ptr` and `len` must come from one `alloc` call, used once.
 pub unsafe fn take(ptr: *mut u8, len: usize) -> Box<[u8]> {
     Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_tail_contains_epoch_nonce_pairs() {
+        let mut bytes = request(1, &Params::default(), &[0; 32], &[]);
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(7u32.to_le_bytes());
+        let decoded = parse(&bytes).unwrap();
+        assert_eq!(decoded.nonces, vec![7]);
+        assert_eq!(decoded.epochs, vec![3]);
+        assert_eq!(
+            bytes,
+            request_proofs(
+                1,
+                &Params::default(),
+                &[0; 32],
+                &[Proof { epoch: 3, nonce: 7 }]
+            )
+        );
+    }
+
+    #[test]
+    fn incomplete_proof_pair_is_rejected() {
+        let mut bytes = request(1, &Params::default(), &[0; 32], &[]);
+        bytes.extend(7u32.to_le_bytes());
+        assert!(matches!(parse(&bytes), Err(ERR_LENGTH)));
+    }
 }

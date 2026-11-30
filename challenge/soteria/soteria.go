@@ -60,11 +60,12 @@ type Impl struct {
 	once     sync.Once
 	setupErr error
 
-	server      *module
-	classifier  *mrc.Middleware
-	classified  classifyCache
-	fingerprint string
-	cacheBuster string
+	server           *module
+	classifier       *mrc.Middleware
+	classified       classifyCache
+	fingerprint      string
+	semanticsVersion uint32
+	cacheBuster      string
 }
 
 // assetPath is where Setup mounts the worker, page script and client module.
@@ -87,7 +88,7 @@ func (i *Impl) load(ctx context.Context) error {
 		return fmt.Errorf("server module: %w", err)
 	}
 
-	client, err := newModule(ctx, clientWasm, "soteria_solve", "soteria_step", "soteria_nonces", "soteria_nonces_len")
+	client, err := newModule(ctx, clientWasm, "soteria_solve", "soteria_step", "soteria_nonces", "soteria_nonces_len", "soteria_epochs")
 	if err != nil {
 		server.Close(ctx) //nolint:errcheck
 		return fmt.Errorf("client module: %w", err)
@@ -110,6 +111,26 @@ func (i *Impl) load(ctx context.Context) error {
 		server.Close(ctx) //nolint:errcheck
 		return fmt.Errorf("soteria: client fingerprint %016x != server fingerprint %016x, rerun go generate", cfp, sfp)
 	}
+
+	sv, err := server.SemanticsVersion(ctx)
+	if err != nil {
+		server.Close(ctx)
+		return err
+	}
+	cv, err := client.SemanticsVersion(ctx)
+	if err != nil {
+		server.Close(ctx)
+		return err
+	}
+	if sv != wireSemanticsVersion {
+		server.Close(ctx)
+		return fmt.Errorf("soteria: unsupported server semantics version %d, Go host requires %d, rerun go generate", sv, wireSemanticsVersion)
+	}
+	if sv != cv {
+		server.Close(ctx)
+		return fmt.Errorf("soteria: client semantics version %d != server semantics version %d, rerun go generate", cv, sv)
+	}
+	i.semanticsVersion = sv
 
 	h := sha256.New()
 	for _, name := range []string{"static/soteria_client.wasm", "static/main.js", "static/worker.js"} {
@@ -164,15 +185,16 @@ func (i *Impl) Setup(mux *http.ServeMux) error {
 
 // info is what the page script needs, rendered as JSON into the page.
 type info struct {
-	Request     string            `json:"request"` // hex soteria::wire header
-	Difficulty  int               `json:"difficulty"`
-	Threshold   uint32            `json:"threshold"`
-	Solutions   uint32            `json:"solutions"`
-	Fingerprint string            `json:"fingerprint"`
-	WorkerURL   string            `json:"workerURL"`
-	WasmURL     string            `json:"wasmURL"`
-	PassURL     string            `json:"passURL"`
-	Strings     map[string]string `json:"strings"`
+	SemanticsVersion uint32            `json:"semanticsVersion"`
+	Request          string            `json:"request"` // hex soteria::wire header
+	Difficulty       int               `json:"difficulty"`
+	Threshold        uint32            `json:"threshold"`
+	Solutions        uint32            `json:"solutions"`
+	Fingerprint      string            `json:"fingerprint"`
+	WorkerURL        string            `json:"workerURL"`
+	WasmURL          string            `json:"wasmURL"`
+	PassURL          string            `json:"passURL"`
+	Strings          map[string]string `json:"strings"`
 }
 
 func (i *Impl) Issue(w http.ResponseWriter, r *http.Request, lg *slog.Logger, in *chall.IssueInput) (templ.Component, error) {
@@ -199,14 +221,15 @@ func (i *Impl) Issue(w http.ResponseWriter, r *http.Request, lg *slog.Logger, in
 	}
 
 	data := info{
-		Request:     hex.EncodeToString(p.Request(nil)),
-		Difficulty:  difficulty,
-		Threshold:   p.Threshold,
-		Solutions:   p.Solutions,
-		Fingerprint: i.fingerprint,
-		WorkerURL:   asset("worker.js"),
-		WasmURL:     asset("soteria_client.wasm"),
-		PassURL:     strings.TrimSuffix(anubis.BasePrefix, "/") + anubis.APIPrefix + "pass-challenge",
+		SemanticsVersion: i.semanticsVersion,
+		Request:          hex.EncodeToString(p.Request(nil)),
+		Difficulty:       difficulty,
+		Threshold:        p.Threshold,
+		Solutions:        p.Solutions,
+		Fingerprint:      i.fingerprint,
+		WorkerURL:        asset("worker.js"),
+		WasmURL:          asset("soteria_client.wasm"),
+		PassURL:          strings.TrimSuffix(anubis.BasePrefix, "/") + anubis.APIPrefix + "pass-challenge",
 		Strings: map[string]string{
 			"calculating":           loc.T("js_calculating_difficulty"),
 			"verification_longer":   loc.T("js_verification_longer"),
@@ -241,6 +264,14 @@ func (i *Impl) Validate(r *http.Request, lg *slog.Logger, in *chall.ValidateInpu
 		return chall.NewError("validate", "invalid response", fmt.Errorf("%w fingerprint", chall.ErrMissingField))
 	}
 
+	version := r.FormValue("semanticsVersion")
+	if version == "" {
+		return chall.NewError("validate", "invalid response", fmt.Errorf("%w semanticsVersion", chall.ErrMissingField))
+	}
+	if version != strconv.FormatUint(uint64(i.semanticsVersion), 10) {
+		return chall.NewError("validate", "outdated client, reload the page", fmt.Errorf("%w: client semantics version %q, want %d", chall.ErrFailed, version, i.semanticsVersion))
+	}
+
 	elapsedTimeStr := r.FormValue("elapsedTime")
 	if elapsedTimeStr == "" {
 		return chall.NewError("validate", "invalid response", fmt.Errorf("%w elapsedTime", chall.ErrMissingField))
@@ -257,18 +288,30 @@ func (i *Impl) Validate(r *http.Request, lg *slog.Logger, in *chall.ValidateInpu
 		return chall.NewError("validate", "invalid challenge", fmt.Errorf("%w: %w", chall.ErrInvalidFormat, err))
 	}
 
-	fields := strings.Split(noncesStr, ",")
+	epochsStr := r.FormValue("epochs")
+	if epochsStr == "" {
+		return chall.NewError("validate", "invalid response", fmt.Errorf("%w epochs", chall.ErrMissingField))
+	}
+	epochFields := strings.SplitN(epochsStr, ",", int(p.Solutions)+1)
+	if len(epochFields) != int(p.Solutions) {
+		return chall.NewError("validate", "invalid response", fmt.Errorf("%w: got %d epochs, want %d", chall.ErrInvalidFormat, len(epochFields), p.Solutions))
+	}
+	fields := strings.SplitN(noncesStr, ",", int(p.Solutions)+1)
 	if len(fields) != int(p.Solutions) {
 		return chall.NewError("validate", "invalid response", fmt.Errorf("%w: got %d nonces, want %d", chall.ErrInvalidFormat, len(fields), p.Solutions))
 	}
 
-	nonces := make([]uint32, len(fields))
+	proofs := make([]Proof, len(fields))
 	for j, f := range fields {
 		n, err := strconv.ParseUint(f, 10, 32)
 		if err != nil {
 			return chall.NewError("validate", "invalid response", fmt.Errorf("%w: nonce %d: %w", chall.ErrInvalidFormat, j, err))
 		}
-		nonces[j] = uint32(n)
+		epoch, err := strconv.ParseUint(epochFields[j], 10, 32)
+		if err != nil {
+			return chall.NewError("validate", "invalid response", fmt.Errorf("%w: epoch %d: %w", chall.ErrInvalidFormat, j, err))
+		}
+		proofs[j] = Proof{Epoch: uint32(epoch), Nonce: uint32(n)}
 	}
 
 	// A cached client module from an older build: its nonces are for
@@ -280,13 +323,13 @@ func (i *Impl) Validate(r *http.Request, lg *slog.Logger, in *chall.ValidateInpu
 	ctx, cancel := context.WithTimeout(r.Context(), verifyTimeout)
 	defer cancel()
 
-	ok, err := i.server.Verify(ctx, p.Request(nonces))
+	ok, err := i.server.Verify(ctx, p.RequestProofs(proofs))
 	if err != nil {
 		return chall.NewError("validate", "internal error", fmt.Errorf("%w: can't run verifier: %w", chall.ErrFailed, err))
 	}
 
 	if !ok {
-		return chall.NewError("verify", "client calculated wrong data", fmt.Errorf("%w: nonces %v rejected", chall.ErrFailed, nonces))
+		return chall.NewError("verify", "client calculated wrong data", fmt.Errorf("%w: proofs %v rejected", chall.ErrFailed, proofs))
 	}
 
 	lg.DebugContext(r.Context(), "challenge took", "elapsedTime", elapsedTime)

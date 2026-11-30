@@ -1,0 +1,50 @@
+name: Test fresh artifacts
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        opcode-seed: ['', '42']
+    env:
+      SOTERIA_OPCODE_SEED: ${{ matrix.opcode-seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.1'
+      - name: Install Rust and Wasmtime
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal --target wasm32-wasip1,wasm32-unknown-unknown
+          rustup default 1.98.0
+          curl -fsSL https://wasmtime.dev/install.sh | bash -s -- --version v51.0.0
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+      - name: Test VM (default and shuffled opcodes)
+        run: |
+          if [ -z "$SOTERIA_OPCODE_SEED" ]; then unset SOTERIA_OPCODE_SEED; fi
+          cargo test --release
+      - name: Generate fresh modules and assets
+        run: |
+          if [ -z "$SOTERIA_OPCODE_SEED" ]; then unset SOTERIA_OPCODE_SEED; fi
+          npm install --global esbuild@0.28.2
+          rm -f challenge/soteria/static/*.wasm
+          go generate ./challenge/soteria
+      - run: node --test tests/browser/worker.test.mjs
+      - run: go test ./...
+      - run: go test -race ./challenge/soteria
+      - name: Install browser engines
+        working-directory: tests/browser
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium firefox webkit
+      - name: Verify browser proofs with Go
+        run: |
+          for browser in chromium firefox webkit; do
+            SOTERIA_BROWSER="$browser" go test ./challenge/soteria -run '^TestBrowserProof$' -count=1 -v
+          done

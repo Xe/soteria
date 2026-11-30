@@ -28,7 +28,7 @@ use std::cell::RefCell;
 pub use soteria::wire::{ERR_LENGTH, ERR_PARAMS};
 /// `soteria_step` was called with no job started.
 pub const ERR_NO_JOB: i32 = -3;
-/// Threshold mode ran out of nonces before finding every solution.
+/// Threshold mode consumed every nonce in every epoch before finding every solution.
 pub const ERR_EXHAUSTED: i32 = -4;
 
 enum Job {
@@ -40,6 +40,7 @@ struct State {
     job: Option<Job>,
     /// What `soteria_nonces` points at, refreshed after every step.
     nonces: Vec<u32>,
+    epochs: Vec<u32>,
     /// What `soteria_lanes` points at, refreshed after every step.
     lanes: [Lane; LANES],
 }
@@ -48,6 +49,7 @@ thread_local! {
     static STATE: RefCell<State> = const { RefCell::new(State {
         job: None,
         nonces: Vec::new(),
+        epochs: Vec::new(),
         lanes: [Lane::EMPTY; LANES],
     }) };
 }
@@ -65,6 +67,7 @@ fn set(job: Option<Job>) {
     STATE.with_borrow_mut(|s| {
         s.job = job;
         s.nonces.clear();
+        s.epochs.clear();
         s.lanes = [Lane::EMPTY; LANES];
     });
 }
@@ -95,14 +98,14 @@ pub unsafe extern "C" fn soteria_solve(ptr: *mut u8, len: usize) -> i32 {
     }
 }
 
-/// Start a best-effort job keeping the `k` lowest digests (1..=32),
-/// replacing any current one. 0 or a negative `ERR_*`. Frees the buffer.
+/// Start a best-effort job keeping the `k` lowest digests (2..=32).
+/// Finite variance requires at least 3. Replaces any current job. 0 or a negative `ERR_*`. Frees the buffer.
 ///
 /// # Safety
 /// `ptr` and `len` must come from one `soteria_alloc` call, used once.
 #[no_mangle]
 pub unsafe extern "C" fn soteria_search(ptr: *mut u8, len: usize, k: u32) -> i32 {
-    let started = start(ptr, len).and_then(|j| match (1..=MAX_BEST as u32).contains(&k) {
+    let started = start(ptr, len).and_then(|j| match (2..=MAX_BEST as u32).contains(&k) {
         true => Ok(j),
         false => Err(ERR_PARAMS),
     });
@@ -121,11 +124,11 @@ pub unsafe extern "C" fn soteria_search(ptr: *mut u8, len: usize, k: u32) -> i32
 /// Run up to `batches` batches (4 nonces each) of the current job. Returns 1
 /// when there's nothing left to do (all solutions found, or the best-effort
 /// search covered every nonce), 0 to keep going, or a negative `ERR_*`.
-/// Best-effort jobs never finish on their own: stop at the deadline.
+/// Best-effort jobs finish when the nonce space is exhausted.
 #[no_mangle]
 pub extern "C" fn soteria_step(batches: u32) -> i32 {
     STATE.with_borrow_mut(|s| {
-        let (code, nonces) = match s.job.as_mut() {
+        let (code, nonces, epochs) = match s.job.as_mut() {
             None => return ERR_NO_JOB,
             Some(Job::Solve(c, solver)) => {
                 let code = match solver.step(c, batches) {
@@ -134,17 +137,33 @@ pub extern "C" fn soteria_step(batches: u32) -> i32 {
                     Progress::Exhausted => ERR_EXHAUSTED,
                 };
                 s.lanes = *solver.lanes();
-                (code, solver.nonces().to_vec())
+                (code, solver.nonces().to_vec(), solver.epochs().to_vec())
             }
             Some(Job::Search(c, challenge, best, next)) => {
                 let end = next.saturating_add(batches).min(BATCHES);
                 c.search_best(challenge, best, *next..end);
                 *next = end;
-                ((end == BATCHES) as i32, best.nonces())
+                (
+                    (end == BATCHES) as i32,
+                    best.nonces(),
+                    vec![0; best.nonces().len()],
+                )
             }
         };
         s.nonces = nonces;
+        s.epochs = epochs;
         code
+    })
+}
+
+/// Cumulative nonces attempted by the current job (including trapping batches).
+/// Counts all sub-challenges; remains unchanged after completion. Zero without a job.
+#[no_mangle]
+pub extern "C" fn soteria_attempts() -> u64 {
+    STATE.with_borrow(|s| match &s.job {
+        Some(Job::Solve(_, solver)) => solver.attempts(),
+        Some(Job::Search(_, _, _, next)) => *next as u64 * LANES as u64,
+        None => 0,
     })
 }
 
@@ -153,6 +172,12 @@ pub extern "C" fn soteria_step(batches: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn soteria_nonces() -> *const u32 {
     STATE.with_borrow(|s| s.nonces.as_ptr())
+}
+
+/// Epochs parallel to `soteria_nonces`, with the same length and lifetime.
+#[no_mangle]
+pub extern "C" fn soteria_epochs() -> *const u32 {
+    STATE.with_borrow(|s| s.epochs.as_ptr())
 }
 
 /// Number of u32s at `soteria_nonces`.
@@ -179,6 +204,12 @@ pub extern "C" fn soteria_estimate() -> f64 {
         Some(Job::Search(_, _, best, _)) => best.estimate().unwrap_or(0.0),
         _ => 0.0,
     })
+}
+
+/// Version of VM and generated challenge semantics.
+#[no_mangle]
+pub extern "C" fn soteria_semantics_version() -> u32 {
+    soteria::SEMANTICS_VERSION
 }
 
 /// This build's opcode numbering, sent with the proof so the server can
@@ -326,6 +357,7 @@ mod tests {
         assert_eq!(soteria_step(1), ERR_NO_JOB);
         assert_eq!(start(request(1, &p, &[0; 32], &[7]), None), ERR_LENGTH);
         assert_eq!(start(request(1, &p, &[0; 32], &[]), Some(0)), ERR_PARAMS);
+        assert_eq!(start(request(1, &p, &[0; 32], &[]), Some(1)), ERR_PARAMS);
         assert_eq!(start(request(1, &p, &[0; 32], &[]), Some(33)), ERR_PARAMS);
         let bad = Params {
             scratchpad: 100,
@@ -337,6 +369,73 @@ mod tests {
         assert_eq!(start(request(1, &bad, &[0; 32], &[]), None), ERR_PARAMS);
         assert_eq!(soteria_step(1), ERR_NO_JOB);
         assert_eq!(soteria_nonces_len(), 0);
+    }
+
+    #[test]
+    fn attempts_count_actual_work_and_reset() {
+        let p = Params {
+            threshold: u32::MAX,
+            solutions: 3,
+            gadgets: 0,
+            scratchpad: 256,
+            ..Default::default()
+        };
+        let (ptr, len) = submit(&request(9, &p, &[1; 32], &[]));
+        assert_eq!(unsafe { soteria_solve(ptr, len) }, 0);
+        assert_eq!(soteria_attempts(), 0);
+        assert_eq!(soteria_step(32), 1);
+        assert_eq!(soteria_attempts(), 12);
+        assert_eq!(soteria_step(32), 1);
+        assert_eq!(soteria_attempts(), 12);
+        let (ptr, len) = submit(&request(9, &p, &[1; 32], &[]));
+        assert_eq!(unsafe { soteria_search(ptr, len, 2) }, 0);
+        assert_eq!(soteria_attempts(), 0);
+        assert_eq!(soteria_step(2), 0);
+        assert_eq!(soteria_attempts(), 8);
+        STATE.with_borrow_mut(|s| {
+            if let Some(Job::Search(_, _, _, next)) = s.job.as_mut() {
+                *next = BATCHES - 1;
+            }
+        });
+        assert_eq!(soteria_step(32), 1);
+        assert_eq!(soteria_attempts(), 1u64 << 32);
+        assert_eq!(soteria_step(32), 1);
+        assert_eq!(soteria_attempts(), 1u64 << 32);
+        set(None);
+        assert_eq!(soteria_attempts(), 0);
+    }
+
+    #[test]
+    fn epochs_parallel_nonces_and_clear_on_restart() {
+        let p = Params {
+            gadgets: 0,
+            scratchpad: 256,
+            threshold: u32::MAX,
+            solutions: 3,
+            ..Default::default()
+        };
+        let epochs = || unsafe {
+            core::slice::from_raw_parts(soteria_epochs(), soteria_nonces_len()).to_vec()
+        };
+        let (ptr, len) = submit(&request(9, &p, &[1; 32], &[]));
+        assert_eq!(unsafe { soteria_solve(ptr, len) }, 0);
+        assert_eq!(soteria_step(32), 1);
+        assert_eq!(epochs(), vec![0; nonces().len()]);
+        assert_eq!(epochs().len(), 3);
+        let (ptr, len) = submit(&request(9, &p, &[1; 32], &[]));
+        assert_eq!(unsafe { soteria_search(ptr, len, 2) }, 0);
+        assert!(epochs().is_empty());
+        assert_eq!(soteria_step(32), 0);
+        assert_eq!(epochs(), vec![0; 2]);
+        let (ptr, len) = submit(&[0; 1]);
+        assert_eq!(unsafe { soteria_solve(ptr, len) }, ERR_LENGTH);
+        assert!(epochs().is_empty());
+        STATE.with_borrow(|s| assert!(s.epochs.is_empty()));
+    }
+
+    #[test]
+    fn semantics_version_matches_server_side() {
+        assert_eq!(soteria_semantics_version(), soteria::SEMANTICS_VERSION);
     }
 
     #[test]

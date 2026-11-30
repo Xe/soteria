@@ -7,6 +7,10 @@ pub mod asm;
 pub mod disasm;
 pub mod sched;
 
+/// Proof protocol and VM semantics version. Bump for incompatible execution or wire changes.
+/// Independent of the per-build opcode numbering fingerprint.
+pub const SEMANTICS_VERSION: u32 = 2;
+
 pub const LANES: usize = 4;
 /// Bytes of memory per lane. Addresses are masked to 20 bits.
 pub const MEM_SIZE: usize = 1 << 20;

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -59,7 +60,7 @@ func TestNewPhoneParams(t *testing.T) {
 		err        error
 	}{
 		{name: "low difficulty is free", difficulty: 1, threshold: 0xFFFFFFFF},
-		{name: "max", difficulty: MaxDifficulty, threshold: 1 << 4},
+		{name: "max", difficulty: 33, threshold: 1 << 4},
 		{name: "too high", difficulty: MaxDifficulty + 1, err: ErrDifficulty},
 		{name: "negative", difficulty: -1, threshold: 0xFFFFFFFF},
 	} {
@@ -161,9 +162,11 @@ func TestPhoneGrace(t *testing.T) {
 			}
 
 			req := mkRequest(t, map[string]string{
-				"nonces":      joinNonces(solveParams(t, want)),
-				"fingerprint": i.fingerprint,
-				"elapsedTime": "42",
+				"nonces":           joinNonces(solveParams(t, want)),
+				"epochs":           joinNonces(make([]uint32, want.Solutions)),
+				"fingerprint":      i.fingerprint,
+				"semanticsVersion": strconv.FormatUint(uint64(i.semanticsVersion), 10),
+				"elapsedTime":      "42",
 			})
 			if err := i.Validate(req, lg, &challenge.ValidateInput{Rule: bot(difficulty), Challenge: c, Store: st}); err != nil {
 				t.Errorf("solution for the issued params failed: %v", err)
@@ -206,9 +209,11 @@ func TestPhoneGraceFailsClosed(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			req := mkRequest(t, map[string]string{
-				"nonces":      nonces,
-				"fingerprint": i.fingerprint,
-				"elapsedTime": "42",
+				"nonces":           nonces,
+				"epochs":           "0,0",
+				"fingerprint":      i.fingerprint,
+				"semanticsVersion": strconv.FormatUint(uint64(i.semanticsVersion), 10),
+				"elapsedTime":      "42",
 			})
 			err := i.Validate(req, lg, &challenge.ValidateInput{Rule: bot(difficulty), Challenge: c, Store: tt.store()})
 			if !errors.Is(err, challenge.ErrInvalidFormat) && !errors.Is(err, challenge.ErrFailed) {
