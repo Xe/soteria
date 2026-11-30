@@ -1,3 +1,4 @@
 /target
 *.sotb
 *.wasm
+/tests/browser/node_modules

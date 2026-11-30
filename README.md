@@ -59,8 +59,8 @@ batch traps with `DivergentControl`.
 
 Nonces are grouped into lane-aligned batches (`nonce & !3`). The server
 verifies by rerunning the whole batch, so client and server agree on traps
-bit-for-bit. Generated puzzles carry an exact fuel budget; an honest run ends
-with exactly zero fuel left.
+bit-for-bit. Generated gadget programs carry a fuel bound that covers the
+maximum loop count. Runs with fewer loop iterations can leave fuel unused.
 
 ## Gadget challenges (`gadgets.rs`, `sched.rs`)
 
@@ -80,14 +80,19 @@ memory is different for every challenge and every nonce. There are 40 gadgets:
 | Lane movement | `CondSwap`, `WordRotate`, `CondNegate`, `CondWordRotate` |
 | Expensive | `ShaAnchor`, `ShaFeistel`, `FoldTap` |
 
-Every gadget except `ShaAnchor` is a bijection on the state, mostly in
-Feistel form (`x op= f(y, z, …)` with `x` not an input to `f`), so lossy ops
+With independent memory inputs, gadgets except `ShaAnchor` use invertible
+state updates, mostly in Feistel form (`x op= f(y, z, …)` with `x` not an input to `f`), so lossy ops
 can't collapse the state space. Gadgets emit sequential steps; the list
 scheduler packs them into bundles around register, predicate, float and
 memory hazards (about 2.7 slots per bundle on the default mix). Float taps
-xor in the result's bits (`fbits`), not its truncated value, so they carry
-full 32-bit entropy. `MemWalk` is an 8-hop pointer chase: each address comes
-from the previous load, so it costs memory latency rather than throughput.
+xor in the result's bits (`fbits`), not its truncated value, so they preserve
+the floating-point bit pattern. This local construction does not prove that gadget
+sequences preserve register-state injectivity: earlier stores can feed later
+updates. The targeted `aliased_store_and_load_preserve_information_in_the_fold`
+test demonstrates equal register outputs with different memory and final digests.
+It does not prove security for arbitrary sequences.
+
+`MemWalk` is an 8-hop pointer chase: each address comes from the previous load, so it costs memory latency rather than throughput.
 The other memory taps address a 16 KiB window half the time, a 256 KiB
 window a quarter of the time and the whole scratchpad otherwise, like
 RandomX's L1/L2/L3 scratchpad levels. `MemBlock` is RandomX's register-file
@@ -125,7 +130,8 @@ and `sha256`, which take 1 fuel each but do far more work (`attempt_cost`).
 
 Instead of searching until a digest falls under a threshold, the client hashes
 until a deadline, keeps the K lowest 64-bit digest prefixes (`Best`) and
-submits only their nonces. The server reruns each distinct batch once and
+submits only their nonces. K must be between 2 and 32; finite estimator
+variance requires K greater than 2. The server reruns each distinct batch once and
 credits `N^ = (K - 1) / u_(K)` attempts, where `u_(K)` is the largest
 submitted prefix as a fraction of 2^64. That estimate is unbiased with a
 relative error of about `1 / sqrt(K - 2)`, 18% at the maximum K of 32.
@@ -145,9 +151,13 @@ points at, the second parses slots against a per-opcode operand signature.
 produces two core modules with no imports: `soteria_client.wasm` solves (for
 browsers) and `soteria_server.wasm` verifies (for wazero). In both, the host
 gets a buffer from `soteria_alloc(len)` and writes a request in the
-`soteria::wire` layout (seed, params, challenge, then nonces for the server).
-Negative results mean a malformed request, and `soteria_fingerprint` returns
-the opcode numbering so the server can reject a client from another build.
+`soteria::wire` layout (seed, params, challenge, then epoch/nonce pairs for the server).
+Negative results mean a malformed request. `soteria_fingerprint` identifies
+the opcode numbering. `soteria_semantics_version` identifies the challenge
+semantics separately. Both modules must agree on both values. Bump
+`SEMANTICS_VERSION` when VM behavior, program generation, or proof semantics
+change. Browser proofs carry `semanticsVersion`; old or missing versions fail
+closed and require a page reload.
 
 The server's `soteria_verify` returns 1 or 0, and `soteria_verify_best`
 returns the credited attempts. The client runs in steps so a Web Worker can
@@ -158,7 +168,45 @@ client.soteria_search(ptr, len, 32);               // or soteria_solve(ptr, len)
 while (performance.now() < deadline && client.soteria_step(16) === 0) {}
 const nonces = new Uint32Array(client.memory.buffer,
   client.soteria_nonces(), client.soteria_nonces_len());
+const epochs = new Uint32Array(client.memory.buffer,
+  client.soteria_epochs(), client.soteria_nonces_len());
 ```
+
+`soteria_attempts()` returns the actual cumulative nonce count as a u64
+(JavaScript BigInt), including attempts across chained sub-challenges.
+
+The Go integration accepts difficulty 0 through 33. Threshold solving searches
+32-bit nonces within a 32-bit epoch. After the final unsuccessful batch, the
+solver advances the epoch and starts again at nonce zero. Each solution carries
+its epoch, and each next sub-challenge starts at epoch zero.
+
+Epoch zero preserves the original sub-challenge input. Later epochs hash the
+base sub-challenge, the little-endian epoch, and the domain tag
+`soteria/nonce-epoch/v1` in a zero-padded 64-byte SHA-256 message. This input
+also changes block-program seeds. Verification derives the submitted epoch
+directly and runs one aligned batch; it does not search earlier epochs.
+Chaining uses the accepted digest. `ERR_EXHAUSTED` occurs only after the last
+nonce of epoch `4294967295`. This finite space makes exhaustion impractical
+at supported difficulties, but does not guarantee every challenge has a solution.
+
+Semantics version 2 keeps the 84-byte header and encodes each proof as
+`epoch:u32le, nonce:u32le`. HTTP submissions require an `epochs` list with
+one entry per nonce. The Go host rejects modules with another semantics
+version, even when both modules agree. Old pages must reload.
+
+Best-effort mode remains in epoch zero and rejects nonzero-epoch submissions.
+The Rust `request` and Go `Params.Request` helpers encode epoch-zero nonces;
+use `request_proofs` or `RequestProofs` for explicit epochs. The Rust stepped
+`Solver` and Go `SolveProofs` preserve epochs. Legacy `Challenge::solve` is
+limited to epoch zero; Go `Solve` returns an error if a result needs an epoch.
+The cumulative attempt counter saturates at `u64::MAX` rather than wrapping.
+JavaScript progress uses a Number, so extremely large counts can lose precision.
+
+The Go verifier reuses instances with exclusive ownership per call. Each
+module permits at most `min(GOMAXPROCS, 16)` active instances and caps each
+instance at 8 MiB of linear memory. Admission respects request cancellation.
+Errors, traps, and cancellation discard the instance. Client solver instances
+are not reused.
 
 In threshold mode, `soteria_lanes()` points at 16 u32s for progress displays:
 per lane, the latest nonce and digest head (`be32(digest[0..4])`, solved when
@@ -191,3 +239,17 @@ commit (`0x$(git rev-parse HEAD | cut -c1-16)`) so builds stay reproducible,
 and ship `opcodes::FINGERPRINT` with challenges so mismatched clients fail
 fast. Only the wire format changes: the assembler, disassembler and VM
 semantics are untouched.
+
+## Integration tests
+
+Run `go generate ./challenge/soteria` before Go tests to rebuild embedded assets.
+Run `go test ./...` and `CGO_ENABLED=1 go test -race ./challenge/soteria`.
+
+For browser tests, run `npm ci` in `tests/browser`, then
+`npx playwright install chromium firefox webkit`. From the repository root,
+run `SOTERIA_BROWSER=chromium go test ./challenge/soteria -run TestBrowserProof -count=1`.
+Repeat with `firefox` and `webkit`. These tests use the real page and worker,
+submit proofs to Go, and check the actual attempt count and version handling.
+
+The GitHub Actions workflow rebuilds assets and runs these checks with default
+and shuffled opcode numbering.
