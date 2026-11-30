@@ -10,7 +10,7 @@
 
 #![cfg(target_arch = "wasm32")]
 
-use soteria::gadgets::Challenge;
+use soteria::gadgets::{Challenge, Proof};
 use soteria::wire::{self, parse};
 pub use soteria::wire::{ERR_LENGTH, ERR_PARAMS};
 
@@ -28,7 +28,15 @@ pub extern "C" fn soteria_alloc(len: usize) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn soteria_verify(ptr: *mut u8, len: usize) -> i32 {
     match parse(&wire::take(ptr, len)) {
-        Ok(r) => Challenge::new(r.seed, r.params).verify(&r.challenge, &r.nonces) as i32,
+        Ok(r) => {
+            let proofs: Vec<_> = r
+                .epochs
+                .iter()
+                .zip(&r.nonces)
+                .map(|(&epoch, &nonce)| Proof { epoch, nonce })
+                .collect();
+            Challenge::new(r.seed, r.params).verify_proofs(&r.challenge, &proofs) as i32
+        }
         Err(e) => e,
     }
 }
@@ -41,6 +49,7 @@ pub unsafe extern "C" fn soteria_verify(ptr: *mut u8, len: usize) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn soteria_verify_best(ptr: *mut u8, len: usize) -> f64 {
     match parse(&wire::take(ptr, len)) {
+        Ok(r) if r.epochs.iter().any(|&epoch| epoch != 0) => 0.0,
         Ok(r) => Challenge::new(r.seed, r.params)
             .verify_best(&r.challenge, &r.nonces)
             .unwrap_or(0.0),
@@ -52,6 +61,12 @@ pub unsafe extern "C" fn soteria_verify_best(ptr: *mut u8, len: usize) -> f64 {
 #[no_mangle]
 pub extern "C" fn soteria_fingerprint() -> u64 {
     soteria::opcodes::FINGERPRINT
+}
+
+/// Shared proof protocol and VM semantics version.
+#[no_mangle]
+pub extern "C" fn soteria_semantics_version() -> u32 {
+    soteria::SEMANTICS_VERSION
 }
 
 #[cfg(test)]
@@ -69,6 +84,36 @@ mod tests {
             core::ptr::copy_nonoverlapping(req.as_ptr(), ptr, req.len());
             f(ptr, req.len())
         }
+    }
+
+    #[test]
+    fn epoch_proofs_through_abi() {
+        let p = Params {
+            gadgets: 0,
+            scratchpad: 256,
+            solutions: 1,
+            threshold: 1 << 28,
+            ..Default::default()
+        };
+        let c = Challenge::new(7, p);
+        let challenge = [9; 32];
+        let nonce = (0..10_000)
+            .find(|&nonce| {
+                c.verify_proofs(&challenge, &[Proof { epoch: 1, nonce }])
+                    && !c.verify_proofs(&challenge, &[Proof { epoch: 0, nonce }])
+            })
+            .expect("epoch-specific proof");
+        let req = soteria::wire::request_proofs(7, &p, &challenge, &[Proof { epoch: 1, nonce }]);
+        assert_eq!(call(&req, soteria_verify), 1);
+        assert_eq!(
+            call(&request(7, &p, &challenge, &[nonce]), soteria_verify),
+            0
+        );
+        assert_eq!(
+            call(&req, soteria_verify_best),
+            0.0,
+            "best effort rejects nonzero epochs"
+        );
     }
 
     #[test]
@@ -100,6 +145,18 @@ mod tests {
         c.search_best(&challenge, &mut best, 0..64);
         let req = request(3, &p, &challenge, &best.nonces());
         assert_eq!(Some(call(&req, soteria_verify_best)), best.estimate());
+        let mut other_epoch = req.clone();
+        other_epoch[HEADER..HEADER + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            call(&other_epoch, soteria_verify_best),
+            0.0,
+            "otherwise valid K=16 proof with nonzero epoch"
+        );
+        other_epoch[HEADER..HEADER + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            Some(call(&other_epoch, soteria_verify_best)),
+            best.estimate()
+        );
         let dup = request(3, &p, &challenge, &[1, 1]);
         assert_eq!(call(&dup, soteria_verify_best), 0.0);
     }

@@ -2,6 +2,7 @@ package soteria
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -29,6 +30,7 @@ func setup(t testing.TB) *Impl {
 	if err := i.Setup(http.NewServeMux()); err != nil {
 		t.Fatalf("can't set up: %v", err)
 	}
+	t.Cleanup(func() { _ = i.server.Close(context.Background()) })
 	return i
 }
 
@@ -103,7 +105,7 @@ func TestThreshold(t *testing.T) {
 		{name: "one attempt per solution is free", difficulty: solutionBits, want: 0xFFFFFFFF},
 		{name: "one bit per solution", difficulty: solutionBits + 1, want: 1 << 31},
 		{name: "old sha256-style 4", difficulty: 16, want: 1 << 18},
-		{name: "max", difficulty: MaxDifficulty, want: 1 << 1},
+		{name: "max", difficulty: 33, want: 1 << 1},
 		{name: "negative", difficulty: -1, err: ErrDifficulty},
 		{name: "too high", difficulty: MaxDifficulty + 1, err: ErrDifficulty},
 		{name: "phone, one attempt per solution is free", difficulty: phoneSolutionBits, bits: phoneSolutionBits, want: 0xFFFFFFFF},
@@ -153,7 +155,7 @@ func TestRequestLayout(t *testing.T) {
 		"04000000" + // solutions
 		"07000000" + // flags
 		"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" + // challenge
-		"2a000000" + "ffffffff") // nonces
+		"00000000" + "2a000000" + "00000000" + "ffffffff") // epoch/nonce pairs
 
 	got := p.Request([]uint32{42, 0xFFFFFFFF})
 	if !bytes.Equal(got, want) {
@@ -287,9 +289,11 @@ func TestValidateAdversarial(t *testing.T) {
 
 	values := func(overrides ...string) map[string]string {
 		v := map[string]string{
-			"nonces":      good,
-			"fingerprint": i.fingerprint,
-			"elapsedTime": "42",
+			"nonces":           good,
+			"epochs":           "0,0,0,0",
+			"fingerprint":      i.fingerprint,
+			"semanticsVersion": strconv.FormatUint(uint64(i.semanticsVersion), 10),
+			"elapsedTime":      "42",
 		}
 		for j := 0; j < len(overrides); j += 2 {
 			if overrides[j+1] == "" {
@@ -407,9 +411,11 @@ func TestSolveVerifyManyChallenges(t *testing.T) {
 		nonces := solve(t, randomData[:], difficulty)
 
 		req := mkRequest(t, map[string]string{
-			"nonces":      joinNonces(nonces),
-			"fingerprint": i.fingerprint,
-			"elapsedTime": "42",
+			"nonces":           joinNonces(nonces),
+			"epochs":           "0,0,0,0",
+			"fingerprint":      i.fingerprint,
+			"semanticsVersion": strconv.FormatUint(uint64(i.semanticsVersion), 10),
+			"elapsedTime":      "42",
 		})
 		in := &challenge.ValidateInput{
 			Rule:      bot(difficulty),

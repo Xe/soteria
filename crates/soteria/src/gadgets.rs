@@ -1053,7 +1053,7 @@ impl Challenge {
         }
     }
 
-    /// Client: find `solutions` nonces.
+    /// Client: find `solutions` nonces in epoch zero.
     pub fn solve(&self, challenge: &[u8; 32], max_batches: u32) -> Option<Vec<u32>> {
         let mut sub = self.first_sub(challenge);
         let mut nonces = Vec::new();
@@ -1071,13 +1071,27 @@ impl Challenge {
         Some(nonces)
     }
 
-    /// Server: rerun one batch per nonce. Cost is `solutions` attempts.
+    /// Server: verify legacy epoch-zero nonces.
     pub fn verify(&self, challenge: &[u8; 32], nonces: &[u32]) -> bool {
         if nonces.len() != self.params.solutions as usize {
             return false;
         }
-        let mut sub = self.first_sub(challenge);
-        for (i, &n) in nonces.iter().enumerate() {
+        let proofs: Vec<_> = nonces
+            .iter()
+            .map(|&nonce| Proof { epoch: 0, nonce })
+            .collect();
+        self.verify_proofs(challenge, &proofs)
+    }
+
+    /// Server: rerun one batch per proof, independently of its epoch number.
+    pub fn verify_proofs(&self, challenge: &[u8; 32], proofs: &[Proof]) -> bool {
+        if proofs.len() != self.params.solutions as usize {
+            return false;
+        }
+        let mut base_sub = self.first_sub(challenge);
+        for (i, proof) in proofs.iter().enumerate() {
+            let sub = epoch_sub(&base_sub, proof.epoch);
+            let n = proof.nonce;
             let lane = n as usize % LANES;
             let Some(r) = self.attempt(&sub, n - lane as u32) else {
                 return false;
@@ -1085,7 +1099,7 @@ impl Challenge {
             if !r[lane].0 {
                 return false;
             }
-            sub = self.next_sub(challenge, i as u32, &r[lane].1);
+            base_sub = self.next_sub(challenge, i as u32, &r[lane].1);
         }
         true
     }
@@ -1174,12 +1188,35 @@ pub fn fuel(program: &Program) -> u64 {
 /// Batches in the nonce space: `batch * LANES` must fit in a u32.
 pub const BATCHES: u32 = 1 << 30;
 
+/// One solution in a domain-separated nonce epoch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Proof {
+    pub epoch: u32,
+    pub nonce: u32,
+}
+
+/// Derive the input for a nonce epoch. Epoch zero preserves legacy proofs.
+/// Other epochs hash base_sub || epochLE || "soteria/nonce-epoch/v1" || zero padding.
+/// This input also keys nonce-block program generation.
+pub fn epoch_sub(base_sub: &[u8; 32], epoch: u32) -> [u8; 32] {
+    if epoch == 0 {
+        return *base_sub;
+    }
+    let mut b = [0u8; 64];
+    b[..32].copy_from_slice(base_sub);
+    b[32..36].copy_from_slice(&epoch.to_le_bytes());
+    let domain = b"soteria/nonce-epoch/v1";
+    b[36..36 + domain.len()].copy_from_slice(domain);
+    sha4::sha256x4([&b; 4])[0]
+}
+
 /// Outcome of `Solver::step`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
     Working,
     Done,
-    /// Ran out of nonces before finding every solution.
+    /// Exhausted every u32 epoch before finding every solution.
     Exhausted,
 }
 
@@ -1208,11 +1245,16 @@ impl Lane {
 }
 
 /// `Challenge::solve` in resumable steps, for callers that must yield, such
-/// as a browser worker checking a deadline. Finds the same nonces as `solve`.
+/// as a browser worker checking a deadline. Matches `solve` in epoch zero,
+/// then derives fresh epochs if a sub-challenge exhausts its nonce space.
 pub struct Solver {
     challenge: [u8; 32],
+    base_sub: [u8; 32],
+    epoch: u32,
+    epochs: Vec<u32>,
     sub: [u8; 32],
     batch: u32,
+    attempted_batches: u64,
     nonces: Vec<u32>,
     lanes: [Lane; LANES],
 }
@@ -1221,8 +1263,12 @@ impl Solver {
     pub fn new(c: &Challenge, challenge: &[u8; 32]) -> Self {
         Solver {
             challenge: *challenge,
+            base_sub: c.first_sub(challenge),
+            epoch: 0,
+            epochs: Vec::new(),
             sub: c.first_sub(challenge),
             batch: 0,
+            attempted_batches: 0,
             nonces: Vec::new(),
             lanes: [Lane::EMPTY; LANES],
         }
@@ -1234,11 +1280,12 @@ impl Solver {
             if self.nonces.len() == c.params.solutions as usize {
                 break;
             }
-            if self.batch == BATCHES {
+            if !self.advance_epoch() {
                 return Progress::Exhausted;
             }
             let base = self.batch * LANES as u32;
             self.batch += 1;
+            self.attempted_batches = self.attempted_batches.saturating_add(1);
             let Some(r) = c.attempt(&self.sub, base) else {
                 continue;
             };
@@ -1252,7 +1299,10 @@ impl Solver {
             if let Some(l) = r.iter().position(|x| x.0) {
                 let i = self.nonces.len() as u32;
                 self.nonces.push(base + l as u32);
-                self.sub = c.next_sub(&self.challenge, i, &r[l].1);
+                self.epochs.push(self.epoch);
+                self.base_sub = c.next_sub(&self.challenge, i, &r[l].1);
+                self.epoch = 0;
+                self.sub = self.base_sub;
                 self.batch = 0;
                 // Keep the last sub-challenge's bests once done, so a final
                 // display still shows them.
@@ -1265,9 +1315,42 @@ impl Solver {
         }
         if self.nonces.len() == c.params.solutions as usize {
             Progress::Done
+        } else if !self.advance_epoch() {
+            Progress::Exhausted
         } else {
             Progress::Working
         }
+    }
+
+    // Move to a fresh domain only after the previous epoch's entire nonce space.
+    fn advance_epoch(&mut self) -> bool {
+        if self.batch != BATCHES {
+            return true;
+        }
+        let Some(epoch) = self.epoch.checked_add(1) else {
+            return false;
+        };
+        self.epoch = epoch;
+        self.sub = epoch_sub(&self.base_sub, epoch);
+        self.batch = 0;
+        self.lanes = [Lane::EMPTY; LANES];
+        true
+    }
+
+    /// Current search epoch; resets to zero after each accepted solution.
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// Epoch of each accepted nonce, in the same order as `nonces`.
+    pub fn epochs(&self) -> &[u32] {
+        &self.epochs
+    }
+
+    /// Cumulative nonces attempted across sub-challenges and epochs, including traps.
+    /// Saturates at u64::MAX.
+    pub fn attempts(&self) -> u64 {
+        self.attempted_batches.saturating_mul(LANES as u64)
     }
 
     /// Solutions found so far, in order.
@@ -1299,3 +1382,152 @@ pub(crate) fn solo(g: Gadget, seed: u64) -> Program {
     emit_any(g, &STATE, &Mix::default(), &mut rng, &mut tmp, &mut code);
     code.finish()
 }
+
+#[cfg(test)]
+mod solver_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn final_batch_rolls_over_without_wrapping_nonce() {
+        let c = Challenge::new(
+            9,
+            Params {
+                threshold: 1,
+                gadgets: 0,
+                scratchpad: 256,
+                ..Default::default()
+            },
+        );
+        let mut s = Solver::new(&c, &[1; 32]);
+        s.batch = BATCHES - 1;
+        s.attempted_batches = BATCHES as u64 - 1;
+        assert_eq!(s.step(&c, 1), Progress::Working);
+        assert_eq!(s.attempts(), 1u64 << 32);
+        assert_eq!(s.epoch(), 1);
+        assert_eq!(s.sub, epoch_sub(&s.base_sub, 1));
+        assert_eq!(s.step(&c, 1), Progress::Working);
+        assert_eq!(s.lanes()[0].nonce, 0);
+        assert_eq!(s.attempts(), (1u64 << 32) + 4);
+    }
+
+    #[test]
+    fn last_epoch_exhausts_and_counts_saturate() {
+        let c = Challenge::new(
+            9,
+            Params {
+                threshold: 1,
+                gadgets: 0,
+                scratchpad: 256,
+                ..Default::default()
+            },
+        );
+        let mut s = Solver::new(&c, &[1; 32]);
+        s.epoch = u32::MAX;
+        s.sub = epoch_sub(&s.base_sub, s.epoch);
+        s.batch = BATCHES - 1;
+        s.attempted_batches = u64::MAX;
+        assert_eq!(s.step(&c, 1), Progress::Exhausted);
+        assert_eq!(s.epoch(), u32::MAX);
+        assert_eq!(s.lanes()[3].nonce, u32::MAX);
+        assert_eq!(s.attempts(), u64::MAX);
+        assert_eq!(s.step(&c, 0), Progress::Exhausted);
+        assert_eq!(s.step(&c, u32::MAX), Progress::Exhausted);
+    }
+
+    #[test]
+    fn solution_in_last_batch_wins_over_epoch_exhaustion() {
+        let c = Challenge::new(
+            9,
+            Params {
+                threshold: u32::MAX,
+                gadgets: 0,
+                scratchpad: 256,
+                ..Default::default()
+            },
+        );
+        let mut s = Solver::new(&c, &[1; 32]);
+        s.epoch = u32::MAX;
+        s.sub = epoch_sub(&s.base_sub, s.epoch);
+        s.batch = BATCHES - 1;
+        assert_eq!(s.step(&c, 1), Progress::Done);
+        assert_eq!(s.epochs(), &[u32::MAX]);
+        assert_eq!(s.nonces(), &[u32::MAX - 3]);
+        assert!(c.verify_proofs(
+            &[1; 32],
+            &[Proof {
+                epoch: u32::MAX,
+                nonce: u32::MAX - 3
+            }]
+        ));
+        assert!(c.verify_proofs(
+            &[1; 32],
+            &[Proof {
+                epoch: u32::MAX,
+                nonce: u32::MAX
+            }]
+        ));
+        assert_eq!(s.step(&c, 10), Progress::Done);
+    }
+
+    #[test]
+    fn epoch_derivation_has_stable_domain_and_layout() {
+        assert_eq!(
+            epoch_sub(&[7; 32], 1),
+            [
+                252, 62, 19, 47, 120, 213, 238, 187, 238, 130, 161, 37, 29, 148, 248, 193, 38, 251,
+                114, 28, 238, 36, 67, 9, 124, 237, 153, 81, 75, 216, 133, 40
+            ]
+        );
+    }
+
+    #[test]
+    fn epochs_change_programs_and_proofs_bind_chaining() {
+        for chained in [false, true] {
+            let c = Challenge::new(
+                9,
+                Params {
+                    threshold: 1 << 27,
+                    solutions: 2,
+                    block: 4,
+                    gadgets: 8,
+                    scratchpad: 256,
+                    chained,
+                    ..Default::default()
+                },
+            );
+            let challenge = [1; 32];
+            let base = c.first_sub(&challenge);
+            assert_eq!(epoch_sub(&base, 0), base);
+            assert_ne!(epoch_sub(&base, 1), epoch_sub(&base, 2));
+            assert_ne!(
+                c.program_for(&base, 0).bundles(),
+                c.program_for(&epoch_sub(&base, 1), 0).bundles()
+            );
+            let mut s = Solver::new(&c, &challenge);
+            s.epoch = 1;
+            s.sub = epoch_sub(&s.base_sub, s.epoch);
+            while s.nonces().is_empty() {
+                assert_eq!(s.step(&c, 1), Progress::Working);
+            }
+            assert_eq!(s.epoch(), 0, "each accepted solution restarts epoch zero");
+            while s.step(&c, 32) == Progress::Working {}
+            assert_eq!(s.epochs(), &[1, 0]);
+            let mut proofs: Vec<_> = s
+                .epochs()
+                .iter()
+                .zip(s.nonces())
+                .map(|(&epoch, &nonce)| Proof { epoch, nonce })
+                .collect();
+            assert!(c.verify_proofs(&challenge, &proofs));
+            proofs[0].epoch = 2;
+            assert!(!c.verify_proofs(&challenge, &proofs));
+            proofs[0].epoch = 1;
+            proofs[1].nonce ^= 1;
+            assert!(!c.verify_proofs(&challenge, &proofs));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "gadget_sequences.rs"]
+mod sequence_tests;

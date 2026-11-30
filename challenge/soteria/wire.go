@@ -12,6 +12,9 @@ import (
 const (
 	headerSize = 84
 
+	// The Go encoder and form parser implement this proof layout.
+	wireSemanticsVersion uint32 = 2
+
 	flagChained = 1 << 0
 	flagFold    = 1 << 1
 	flagFill    = 1 << 2
@@ -39,9 +42,15 @@ const (
 	phoneDifficultyCut = 4
 )
 
-// MaxDifficulty is the highest difficulty whose per-solution threshold keeps
-// at least one bit, so a solution is expected well inside the nonce space.
+// MaxDifficulty retains the original 33-bit work limit. Threshold solving
+// continues in a fresh epoch when a 32-bit nonce space has no solution.
 const MaxDifficulty = 31 + solutionBits
+
+// Proof selects one nonce in an independently derived epoch of a sub-challenge.
+type Proof struct {
+	Epoch uint32
+	Nonce uint32
+}
 
 var (
 	ErrDifficulty = errors.New("soteria: difficulty out of range")
@@ -129,9 +138,19 @@ func newParams(randomData []byte, difficulty, solutionBits int) (*Params, error)
 	return p, nil
 }
 
-// Request encodes p and nonces in the soteria::wire layout.
+// Request encodes epoch-zero nonces in the soteria::wire layout.
+// Use RequestProofs to preserve epochs returned by a threshold solver.
 func (p *Params) Request(nonces []uint32) []byte {
-	b := make([]byte, headerSize, headerSize+4*len(nonces))
+	proofs := make([]Proof, len(nonces))
+	for i, nonce := range nonces {
+		proofs[i].Nonce = nonce
+	}
+	return p.RequestProofs(proofs)
+}
+
+// RequestProofs encodes (epoch, nonce) pairs after the shared request header.
+func (p *Params) RequestProofs(proofs []Proof) []byte {
+	b := make([]byte, headerSize, headerSize+8*len(proofs))
 	le := binary.LittleEndian
 
 	le.PutUint64(b[0:], p.Seed)
@@ -145,8 +164,9 @@ func (p *Params) Request(nonces []uint32) []byte {
 	le.PutUint32(b[48:], p.Flags)
 	copy(b[52:], p.Challenge[:])
 
-	for _, n := range nonces {
-		b = le.AppendUint32(b, n)
+	for _, proof := range proofs {
+		b = le.AppendUint32(b, proof.Epoch)
+		b = le.AppendUint32(b, proof.Nonce)
 	}
 
 	return b

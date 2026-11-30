@@ -10,7 +10,8 @@
 //! N^ = (K - 1) / u_(K)
 //! ```
 //!
-//! is an unbiased estimate of N with variance N(N - K + 1) / (K - 2), a
+//! requires K >= 2. Finite variance requires K >= 3. It is an unbiased
+//! estimate of N with variance N(N - K + 1) / (K - 2), a
 //! relative error of about 1 / sqrt(K - 2) (18% at K = 32). A client can only
 //! lose credit by lying: any set other than its true K lowest has a larger
 //! maximum. `threshold`, `solutions` and `chained` don't apply in this mode.
@@ -31,6 +32,7 @@ fn prefix(digest: &[u8; 32]) -> u64 {
 /// N^ from K and the largest of the K lowest prefixes. The +1 keeps a zero
 /// prefix finite; the bias it adds is 2^-64.
 pub fn estimate(k: usize, kth: u64) -> f64 {
+    assert!((2..=MAX_BEST).contains(&k));
     (k - 1) as f64 / ((kth as f64 + 1.0) / 18_446_744_073_709_551_616.0)
 }
 
@@ -42,7 +44,7 @@ pub struct Best {
 
 impl Best {
     pub fn new(k: usize) -> Self {
-        assert!((1..=MAX_BEST).contains(&k));
+        assert!((2..=MAX_BEST).contains(&k));
         Best {
             k,
             kept: Vec::with_capacity(k + 1),
@@ -90,7 +92,7 @@ impl Challenge {
     /// is malformed. Multiply by `attempt_cost` for bundle-equivalents.
     /// Nonces sharing a batch are verified by one rerun.
     pub fn verify_best(&self, challenge: &[u8; 32], nonces: &[u32]) -> Option<f64> {
-        if !(1..=MAX_BEST).contains(&nonces.len()) {
+        if !(2..=MAX_BEST).contains(&nonces.len()) {
             return None;
         }
         let mut sorted = nonces.to_vec();

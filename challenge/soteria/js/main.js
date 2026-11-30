@@ -124,7 +124,7 @@ const solve = (module, request, onProgress) =>
       worker.terminate();
       reject(new Error(event.message || "worker failed to start"));
     };
-    worker.postMessage({ module, request });
+    worker.postMessage({ module, request, semanticsVersion: info.semanticsVersion });
   });
 
 (async () => {
@@ -172,7 +172,9 @@ const solve = (module, request, onProgress) =>
     const u = new URL(info.passURL, window.location.href);
     u.searchParams.set("id", challenge.id);
     u.searchParams.set("nonces", result.nonces.join(","));
+    u.searchParams.set("epochs", result.epochs.join(","));
     u.searchParams.set("fingerprint", result.fingerprint);
+    u.searchParams.set("semanticsVersion", result.semanticsVersion);
     u.searchParams.set("redir", redirectURL());
     u.searchParams.set("elapsedTime", `${t1 - t0}`);
 

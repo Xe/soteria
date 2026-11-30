@@ -982,6 +982,8 @@ mod gadget_tests {
                 let mut s = Solver::new(&c, &challenge);
                 assert_eq!(s.step(&c, 0), Progress::Working);
                 while s.step(&c, chunk) == Progress::Working {}
+                let attempts: u64 = want.iter().map(|&n| (n as u64 / 4 + 1) * 4).sum();
+                assert_eq!(s.attempts(), attempts);
                 assert_eq!(
                     s.nonces(),
                     want,
@@ -1546,6 +1548,7 @@ mod best_tests {
         let credit = c.verify_best(&challenge, &nonces).unwrap();
 
         assert_eq!(c.verify_best(&challenge, &[]), None);
+        assert_eq!(c.verify_best(&challenge, &nonces[..1]), None);
         let too_many: Vec<u32> = (0..MAX_BEST as u32 + 1).collect();
         assert_eq!(c.verify_best(&challenge, &too_many), None);
         let mut dup = nonces.clone();
@@ -1587,13 +1590,16 @@ mod wire_tests {
             "08000000030000000200000003000000020000000100000000", // mix (+ first byte of scratchpad)
         ];
         assert!(hex.starts_with(&want.concat()), "{hex}");
-        assert_eq!(req.len(), HEADER + 8);
+        assert_eq!(req.len(), HEADER + 16);
         assert_eq!(
             &req[36..52],
             [0, 0x40, 0, 0, 4, 3, 2, 1, 1, 0, 0, 0, 7, 0, 0, 0]
         );
         assert_eq!(&req[52..84], [0xAA; 32]);
-        assert_eq!(&req[84..], [5, 0, 0, 0, 0xEF, 0xBE, 0xAD, 0xDE]);
+        assert_eq!(
+            &req[84..],
+            [0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0xEF, 0xBE, 0xAD, 0xDE]
+        );
     }
 
     #[test]
@@ -1607,8 +1613,8 @@ mod wire_tests {
         };
         let r = parse(&request(42, &p, &[9; 32], &[1, 2, 3])).ok().unwrap();
         assert_eq!(
-            (r.seed, r.challenge, r.nonces),
-            (42, [9; 32], vec![1, 2, 3])
+            (r.seed, r.challenge, r.nonces, r.epochs),
+            (42, [9; 32], vec![1, 2, 3], vec![0; 3])
         );
         assert_eq!(format!("{:?}", r.params), format!("{p:?}"));
     }
